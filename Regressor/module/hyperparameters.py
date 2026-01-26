@@ -33,42 +33,41 @@ class HyperparametersConfig:
     # ==================== TREE-BASED ALGORITHMS ====================
     
     RANDOM_FOREST = {
-            'n_estimators': [50, 100, 150, 200, 250, 300],
-            'max_features': ['sqrt', 0.5],
-            'max_samples': [None, 0.7, 0.9],
+            'n_estimators': [50, 100, 150],      # 3 (było: 5) — plateau po 100 drzewach
+            'max_features': ['sqrt', None],       # 2 (było: 3) — 'sqrt' zwykle wystarczy
+            'max_samples': [None, 0.8],           # 2 (było: 3) — pominąć 0.7
             'bootstrap': [True],
-            'max_depth': [2, 3, 4, 5],
-            'min_samples_split': [2, 4],
-            'min_samples_leaf': [3, 5, 8],
-       
-    }
+            'max_depth': [3, 4, 5],               # 3 (było: 5) — mniejsze dla N=57
+            'min_samples_split': [3, 5],          # 2 (było: 2) — ZWIĘKSZ dla regularyzacji
+            'min_samples_leaf': [3, 5],           # 2 (było: 3) — ZWIĘKSZ dla regularyzacji
+        }
    
     XGBOOST = {
-            'n_estimators': [5, 10, 20, 30],
-            'colsample_bytree': [0.3, 0.5],
-            'learning_rate': [0.01, 0.05, 0.1],
-            'max_depth': [1, 2],
-            'subsample': [0.5, 0.6],
-            'reg_alpha': [0, 1, 10, 20],
-            'reg_lambda': [1, 10, 20],
-            'min_child_weight': [5, 8, 10],
-    }
+            'n_estimators': [10, 20, 30],              # 3 (było: 4) — 50+ = overfitting
+            'colsample_bytree': [0.5, 0.8, 1.0],      # 3 (było: 3) — OK
+            'learning_rate': [0.01, 0.05],            # 2 (było: 3) — pominąć 0.1
+            'max_depth': [1, 2, 3],                    # 3 (było: 2) — dodaj 3
+            'subsample': [0.6, 0.8],                  # 2 (było: 2) — OK
+            'reg_alpha': [0, 1, 10],                  # 3 (było: 4) — pominąć 20
+            'reg_lambda': [1, 10],                    # 2 (było: 3) — pominąć 20
+            'min_child_weight': [1, 3, 5],            # 3 (było: 3) — OBNIŻ z [5,8,10]
+        }
    
     GRADIENT_BOOSTING = {
-            'n_estimators': [5, 10, 20, 30],
-            'learning_rate': [0.01, 0.05, 0.1],
-            'max_depth': [1, 2],
-            'subsample': [0.4, 0.5, 0.6],
-            'max_features': ['sqrt', 0.3],
-            'min_samples_split': [10, 15, 20],
-            'min_samples_leaf': [5, 8, 10],
-    }
-   
+            'n_estimators': [10, 20, 30],          # 3 (było: 4)
+            'learning_rate': [0.01, 0.05],        # 2 (było: 3) — pominąć 0.1
+            'max_depth': [1, 2],                  # 2 (było: 2) — OK
+            'subsample': [0.6, 0.8],              # 2 (było: 3) — pominąć 0.4
+            'max_features': ['sqrt', 0.5],        # 2 (było: 3) — pominąć 1.0
+            'min_samples_split': [5, 10],         # 2 (było: 3) — zwiększone
+            'min_samples_leaf': [3, 5],           # 2 (było: 3) — zwiększone
+        }
+        
     # ==================== SVM ALGORITHMS ====================
    
     SVM = {
             'C': [0.01, 0.1, 1, 10, 50, 100],
-            'kernel': ['linear', 'rbf', 'poly'],
+            'kernel': ['linear', 'rbf'],
             'gamma': ['scale', 'auto', 0.0001, 0.001, 0.01, 0.1],
             'epsilon': [0.001, 0.01, 0.1, 0.2, 0.5, 1.0],
     }
@@ -83,7 +82,7 @@ class HyperparametersConfig:
     KNN = {
             'n_neighbors': [3, 5, 7, 9, 11],
             'weights': ['uniform', 'distance'],
-            'algorithm': ['auto', 'ball_tree', 'kd_tree', 'brute'],
+            'algorithm': ['auto'],
             'p': [1, 2, 3],
             'metric': ['euclidean', 'manhattan', 'chebyshev', 'minkowski'],
     }
@@ -93,8 +92,8 @@ class HyperparametersConfig:
    
     DECISION_TREE = {
             'max_depth': [2, 3, 4],
-            'min_samples_split': [3, 5, 8, 10, 15],
-            'min_samples_leaf': [3, 4, 5, 6, 8],
+            'min_samples_split': [3, 5],
+            'min_samples_leaf': [2, 3],
             'criterion': ['squared_error', 'friedman_mse', 'absolute_error'],
             'splitter': ['best', 'random'],
             'max_features': ['sqrt', None],

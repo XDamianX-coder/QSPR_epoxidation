@@ -26,7 +26,7 @@ class QSPRConfig:
     def __init__(self, config_name: str = "config.yaml"):
         self.config_path = self._find_config(config_name)
         self.config = self._load()
-        #print(f"✅ Config loaded: {self.config_path.absolute()}")
+        #print(f" Config loaded: {self.config_path.absolute()}")
     
     def _find_config(self, config_name: str) -> Path:
         here = Path(__file__).parent / config_name
@@ -35,7 +35,7 @@ class QSPRConfig:
         if qspr_dir.exists(): return qspr_dir
         cwd = Path.cwd() / config_name
         if cwd.exists(): return cwd
-        raise FileNotFoundError(f"❌ config.yaml not found near {__file__}")
+        raise FileNotFoundError(f" config.yaml not found near {__file__}")
 
     def _load(self) -> Dict[str, Any]:
         with open(self.config_path, 'r', encoding='utf-8') as f:
@@ -82,9 +82,9 @@ from sklearn.impute import SimpleImputer
 from sklearn.base import clone
 
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import RobustScaler, StandardScaler
 from sklearn.inspection import permutation_importance
-from sklearn.feature_selection import RFE, mutual_info_regression
+from sklearn.feature_selection import RFECV, f_regression, RFE, mutual_info_regression
 from sklearn.pipeline import Pipeline
 from sklearn.decomposition import PCA
 
@@ -93,12 +93,22 @@ from scipy import stats
 from scipy.spatial import ConvexHull
 import math
 
+from collections import Counter
+from sklearn.feature_selection import VarianceThreshold
+
 import matplotlib.pyplot as plt
 
 from typing import Dict, List, Optional, Tuple
 from chython import smiles as parse_smiles
 
 from hyperparameters import HyperparametersConfig
+
+try:
+    from morfeus import Sterimol
+    MORFEUS_AVAILABLE = True
+except ImportError:
+    MORFEUS_AVAILABLE = False
+    print("WARNING: 'morfeus-ml' not installed. Sterimol values will be NaN.")
 
 import sys
 _banner_key = 'MODELS_CREATION_BANNER_'
@@ -117,8 +127,13 @@ if os.environ.get(_banner_key) != 'TRUE':
     sys.modules['models_creation_banner'] = type('Banner', (), {'printed': True})()
 
 
+
 # =============================================================================
-# PART 1: DOPTOOLS CIRCUS DESCRIPTORS INTEGRATION
+# MOLECULAR DESCRIPTORS
+# =============================================================================
+
+# =============================================================================
+# DOPTOOLS CIRCUS & CHYLINE DESCRIPTORS INTEGRATION
 # =============================================================================
 
 
@@ -150,8 +165,6 @@ class CircuSDescriptorCalculator:
         """
         self.use_circus = use_circus
         self.use_chyline = use_chyline
-        self.circus_calculator = None
-        self.chyline_calculator = None
         
         # Initialize descriptor calculators
         if self.use_circus:
@@ -201,7 +214,10 @@ class CircuSDescriptorCalculator:
                 molecules.append(None)
         
         # Filter out None values
-        molecules = [m for m in molecules if m is not None]
+        bad_idx = [i for i, m in enumerate(molecules) if m is None]
+        if bad_idx:
+                raise ValueError(f"Chython parse failed for {len(bad_idx)} SMILES, indexes: {bad_idx}")
+        #molecules = [m for m in molecules if m is not None] #NEW
         return molecules
     
     def calculate_circus_descriptors(self, 
@@ -432,79 +448,208 @@ class CircuSDescriptorCalculator:
             return df
 
 # =============================================================================
-# PART 2: ADVANCED DESCRIPTORS
+# SUBSTRUCTURE FINDER FOR STERIMOL & ELECTRONIC DESCRIPTORS
+# =============================================================================
+
+class EnoneCoreFinder:
+    """
+    RESPONSIBILITY: 
+    1. Find the Enone Core (C=C-C=O).
+    2. Identify and Align Substituents (R1, R2).
+    Returns a structured dictionary (CoreMap) used by other calculators.
+    """
+    def __init__(self):
+        self.enone_pattern = Chem.MolFromSmarts('[CX3]=[CX3]-[CX3]=[OX1]')
+
+    def get_core_map(self, mol):
+        """Returns dict with atom indices for Beta, Alpha, Carbonyl, Oxygen and Substituents."""
+        matches = mol.GetSubstructMatches(self.enone_pattern)
+        if not matches:
+            return None
+        
+        match = matches[0]
+        core = {
+            'beta': match[0],
+            'alpha': match[1],
+            'carbonyl': match[2],
+            'oxygen': match[3]
+        }
+        scaffold_atoms = set(core.values())
+
+        # Helper to find subs
+        def get_subs(core_idx):
+            atom = mol.GetAtomWithIdx(core_idx)
+            subs = [n.GetIdx() for n in atom.GetNeighbors() if n.GetIdx() not in scaffold_atoms]
+            # Sort: Heavy first
+            subs.sort(key=lambda x: (-mol.GetAtomWithIdx(x).GetAtomicNum(), -mol.GetAtomWithIdx(x).GetMass()))
+            return subs
+
+        # Build full map
+        core_map = {
+            'core_atoms': core,
+            'subs': {
+                'Beta': get_subs(core['beta']),
+                'Alpha': get_subs(core['alpha']),
+                'Carbonyl': get_subs(core['carbonyl'])
+            }
+        }
+        return core_map
+
+# =============================================================================
+# STERIMOL DESCRIPTORS L, B1, B5 CALCULATOR
 # =============================================================================
 
 class SterimolCalculator:
-    """Calculate Sterimol parameters (L, B1, B5) for substituents"""
-    
-    @staticmethod
-    def calculate_sterimol(mol, atom_idx):
-        """Calculate Sterimol parameters for substituent"""
-        try:
-            AllChem.EmbedMolecule(mol, randomSeed=42)
-            AllChem.MMFFOptimizeMolecule(mol)
-            
-            conf = mol.GetConformer()
-            atom_pos = np.array(conf.GetAtomPosition(atom_idx))
-            
-            distances = []
-            for neighbor_idx in range(mol.GetNumAtoms()):
-                if neighbor_idx != atom_idx:
-                    neighbor_pos = np.array(conf.GetAtomPosition(neighbor_idx))
-                    dist = np.linalg.norm(atom_pos - neighbor_pos)
-                    distances.append(dist)
-            
-            if not distances:
-                return np.nan, np.nan, np.nan
-            
-            L = np.max(distances)
-            sorted_dist = sorted(distances)
-            B1 = sorted_dist[max(0, len(sorted_dist)//5)]
-            B5 = sorted_dist[len(sorted_dist)//2]
-            
-            return L, B1, B5
-        except:
-            return np.nan, np.nan, np.nan
+    """
+    Calculate Sterimol (L, B1, B5) based on the provided CoreMap.
+    """
 
-class ElectronicDescriptors:
-    """Calculate electronic properties"""
-    
-    pauling_electronegativity = {
-        1: 2.20, 6: 2.55, 7: 3.04, 8: 3.44, 9: 3.98,
-        16: 2.58, 17: 3.16, 35: 2.96, 53: 2.66
-    }
-    
-    atomic_polarizability = {
-        1: 0.667, 6: 1.760, 7: 1.100, 8: 0.802, 9: 0.557,
-        16: 3.800, 17: 2.180, 35: 3.050, 53: 5.390
-    }
-    
-    @staticmethod
-    def get_electronegativity(mol, atom_idx):
+    def calculate(self, mol, core_map):
+        results = {}
+        if not core_map:
+            return results
+
+        if not MORFEUS_AVAILABLE:
+            return results
+
+        for pos_name, subs in core_map['subs'].items():
+            anchor_idx = core_map['core_atoms'][pos_name.lower()]
+
+            # R1 (always)
+            if len(subs) > 0:
+                self._calc_one(mol, subs[0], anchor_idx, f"{pos_name}_R1", results)
+
+            # R2 (only beta carbon atom)
+            if pos_name == 'Beta' and len(subs) > 1:
+                self._calc_one(mol, subs[1], anchor_idx, f"{pos_name}_R2", results)
+
+        return results
+
+    def _calc_one(self, mol, sub_idx, anchor_idx, prefix, results):
         try:
-            atom = mol.GetAtomWithIdx(atom_idx)
-            atomic_num = atom.GetAtomicNum()
-            return ElectronicDescriptors.pauling_electronegativity.get(atomic_num, np.nan)
-        except:
-            return np.nan
-    
-    @staticmethod
-    def get_polarizability(mol, atom_idx):
-        try:
-            atom = mol.GetAtomWithIdx(atom_idx)
-            atomic_num = atom.GetAtomicNum()
-            return ElectronicDescriptors.atomic_polarizability.get(atomic_num, np.nan)
-        except:
-            return np.nan
+            # 1. Identify substituent atoms (BFS) - THIS IS KEY
+            sub_atoms = set([sub_idx])
+            stack = [sub_idx]
+            visited = {sub_idx, anchor_idx}  # anchor_idx is blocked!
+
+            while stack:
+                curr = stack.pop()
+                atom = mol.GetAtomWithIdx(curr)
+                for n in atom.GetNeighbors():
+                    n_idx = n.GetIdx()
+                    if n_idx not in visited:
+                        visited.add(n_idx)
+                        sub_atoms.add(n_idx)
+                        stack.append(n_idx)
+
+            # Add anchor_idx to list (Morfeus needs it as reference point)
+            relevant_indices = list(sub_atoms) + [anchor_idx]
+
+            # Get elements and coords ONLY for these atoms
+            elements = []
+            coordinates = []
+            conf = mol.GetConformer()
+
+            # Map old_index -> new_index (for Morfeus)
+            idx_map = {old_idx: i+1 for i, old_idx in enumerate(relevant_indices)}  # 1-based for Morfeus
+
+            for idx in relevant_indices:
+                atom = mol.GetAtomWithIdx(idx)
+                elements.append(atom.GetSymbol())
+                pos = conf.GetAtomPosition(idx)
+                coordinates.append([pos.x, pos.y, pos.z])
+
+            # New indices for Sterimol
+            new_sub_idx = idx_map[sub_idx]
+            new_anchor_idx = idx_map[anchor_idx]
+
+            # Call Morfeus on trimmed fragment
+            st = Sterimol(elements, coordinates, new_anchor_idx, new_sub_idx)
+
+            results[f"Sterimol_{prefix}_L"] = st.L_value
+            results[f"Sterimol_{prefix}_B1"] = st.B_1_value
+            results[f"Sterimol_{prefix}_B5"] = st.B_5_value
+
+        except Exception as e:
+            results[f"Sterimol_{prefix}_L"] = np.nan
+            results[f"Sterimol_{prefix}_B1"] = np.nan
+            results[f"Sterimol_{prefix}_B5"] = np.nan
 
 # =============================================================================
-# PART 3: CHEMBERTA TRANSFER LEARNING
+# ELECTRONIC DESCRIPTOR CALCULATOR
+# =============================================================================
+
+class ElectronicCalculator:
+    """
+    RESPONSIBILITY: Calculate Electronic props (Gasteiger Charges & Differentials).
+    Only substituent EN is retained (core atoms have constant values).
+    """
+
+    pauling_electronegativity = {
+        1: 2.20, 6: 2.55, 7: 3.04, 8: 3.44, 9: 3.98,
+        15: 2.19, 16: 2.58, 17: 3.16, 35: 2.96, 53: 2.66
+    }
+
+    def calculate(self, mol, core_map):
+        results = {}
+        if not core_map:
+            return results
+
+        # 1. CORE ATOMS (Only Charges!)
+        for name, idx in core_map['core_atoms'].items():
+            atom = mol.GetAtomWithIdx(idx)
+            try:
+                val = float(atom.GetProp('_GasteigerCharge'))
+            except:
+                val = np.nan
+            results[f'{name.capitalize()}_Charge'] = val
+
+        # 2. SUBSTITUENTS (Charges + EN for first atom)
+        for pos_name, subs in core_map['subs'].items():
+            # R1
+            if len(subs) > 0:
+                self._get_sub_props(mol, subs[0], f"{pos_name}_R1", results)
+
+            # R2 (Only for Beta)
+            if pos_name == 'Beta' and len(subs) > 1:
+                self._get_sub_props(mol, subs[1], f"{pos_name}_R2", results)
+
+        # 3. KEY DIFFERENCES (Reactivity Indices)
+        try:
+            results['Diff_Charge_Beta_Alpha'] = results['Beta_Charge'] - results['Alpha_Charge']
+            results['Diff_Charge_C_O'] = results['Carbonyl_Charge'] - results['Oxygen_Charge']
+            results['Diff_Charge_Beta_Oxygen'] = results['Beta_Charge'] - results['Oxygen_Charge']
+        except:
+            pass
+
+        return results
+
+    def _get_sub_props(self, mol, atom_idx, prefix, results_dict):
+        try:
+            atom = mol.GetAtomWithIdx(atom_idx)
+            atomic_num = atom.GetAtomicNum()
+
+            # Charge
+            try:
+                charge = float(atom.GetProp('_GasteigerCharge'))
+            except:
+                charge = np.nan
+            results_dict[f'{prefix}_Charge'] = charge
+
+            # EN only for substituents (varies here)
+            results_dict[f'{prefix}_EN'] = self.pauling_electronegativity.get(atomic_num, np.nan)
+
+        except:
+            results_dict[f'{prefix}_Charge'] = np.nan
+            results_dict[f'{prefix}_EN'] = np.nan
+
+# =============================================================================
+# CHEMBERTA EMBEDDINGS (DESCRIPTORS) CALCULATOR
 # =============================================================================
 
 class ChemBERTaEmbedder:
     """ChemBERTa embeddings (pre-trained on 10M PubChem molecules)"""
-    
+
     def __init__(self, model_name="DeepChem/ChemBERTa-77M-MTR"):
         try:
             from transformers import AutoTokenizer, AutoModel
@@ -513,24 +658,713 @@ class ChemBERTaEmbedder:
             self.available = True
         except ImportError:
             self.available = False
-    
+
     def get_embedding(self, smiles):
         if not self.available:
             return np.zeros(384)
-        
+
         try:
             import torch
-            inputs = self.tokenizer(smiles, return_tensors="pt", 
-                                   padding=True, truncation=True)
+            inputs = self.tokenizer(smiles, return_tensors="pt",
+                                    padding=True, truncation=True)
             with torch.no_grad():
                 outputs = self.model(**inputs)
-            cls_embedding = outputs.last_hidden_state[0, 0, :].numpy()
+                cls_embedding = outputs.last_hidden_state[0, 0, :].numpy()
             return cls_embedding
         except:
             return np.zeros(384)
 
+
 # =============================================================================
-# PART 4: BASELINE MODELS
+# SMART ROOTING UTILS
+# =============================================================================
+
+class SmartRooter:
+    """
+    Ensures SMILES are always rooted (started) at the Enone Oxygen or central C=C bond.
+    Eliminates randomization in canonical SMILES generation.
+    """
+
+    def __init__(self):
+        # Enone: C=C-C=O (strict pattern)
+        self.enone_pattern = Chem.MolFromSmarts('C=CC=O')
+
+        # Generic Double Bond
+        self.double_bond_pattern = Chem.MolFromSmarts('C=C')
+
+    def get_root_atom_idx(self, mol):
+        """Returns the index of the best atom to start the SMILES string."""
+        root_atom_idx = -1
+
+        # PRIORITY 1: Enone Oxygen
+        if mol.HasSubstructMatch(self.enone_pattern):
+            matches = mol.GetSubstructMatches(self.enone_pattern)
+            # In SMARTS 'C=CC=O': atoms are 0,1,2,3. Atom 3 is Oxygen.
+            target_match = matches[0]
+            root_atom_idx = target_match[-1]
+
+        # PRIORITY 2: Central C=C (non-aromatic)
+        elif mol.HasSubstructMatch(self.double_bond_pattern):
+            matches = mol.GetSubstructMatches(self.double_bond_pattern)
+            best_score = -1
+
+            for match in matches:
+                idx1, idx2 = match
+                bond = mol.GetBondBetweenAtoms(idx1, idx2)
+
+                # Skip aromatic bonds
+                if bond.GetIsAromatic():
+                    continue
+
+                # Heuristic: Pick atom with more heavy neighbors (centrality)
+                degree = len(mol.GetAtomWithIdx(idx1).GetNeighbors()) + \
+                         len(mol.GetAtomWithIdx(idx2).GetNeighbors())
+
+                if degree > best_score:
+                    best_score = degree
+                    root_atom_idx = idx1
+
+        # FALLBACK
+        if root_atom_idx == -1:
+            return -1
+
+        return root_atom_idx
+
+
+# Initialize globally
+smart_rooter = SmartRooter()
+
+
+def get_standardized_mol(smiles):
+    """Returns (smart_rooted_smiles, mol_object_with_Hs)"""
+    try:
+        if pd.isna(smiles):
+            return None, None
+
+        # Base Molecule
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            print(f"Warning: Could not parse SMILES: {smiles}")
+            return None, None
+
+        # Find rooting point (Enone Oxygen)
+        root_idx = smart_rooter.get_root_atom_idx(mol)
+
+        # Generate SMILES
+        if root_idx != -1:
+            smart_smiles = Chem.MolToSmiles(mol, rootedAtAtom=root_idx, canonical=True, isomericSmiles=True)
+        else:
+            print(f" ROOTING WARNING: No Enone/Core C=C found for SMILES: {smiles}")
+            print(f" -> Using default RDKit canonicalization (random start atom).")
+            smart_smiles = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+        # 3D Conformer with Hs (Deterministic)
+        mol_3d = Chem.MolFromSmiles(smart_smiles)
+        mol_3d = Chem.AddHs(mol_3d)
+
+        params = AllChem.ETKDGv3()
+        params.randomSeed = 42
+
+        res = AllChem.EmbedMolecule(mol_3d, params)
+        if res == -1:
+            print(f"Warning: 3D embedding failed for {smiles}")
+
+        AllChem.MMFFOptimizeMolecule(mol_3d)
+
+        # Compute Gasteiger Charges
+        try:
+            AllChem.ComputeGasteigerCharges(mol_3d)
+        except:
+            print(f"Warning: Could not compute Gasteiger charges for {smiles}")
+
+        return smart_smiles, mol_3d
+
+    except Exception as e:
+        print(f"Error processing {smiles}: {e}")
+        return None, None
+
+# =============================================================================
+# PREPARE FINAL DATAFRAME WITH DESCRIPTORS
+# =============================================================================
+
+def prepare_data_from_csvs(train_csv: str, test_csv: str, target_col: str,
+                           output_dir: Optional[str] = None):
+    """
+    Load separate train and test CSV files and calculate comprehensive descriptors.
+
+    Parameters
+    ----------
+    train_csv : str
+        Path to training CSV file
+    test_csv : str
+        Path to test CSV file
+    target_col : str
+        Name of target column
+    output_dir : str
+        Directory to save descriptor files
+    config : CONFIG object
+        Configuration object with descriptor settings
+
+    Returns
+    -------
+    tuple: (train_data, test_data) both with calculated descriptors and target
+    """
+
+    # Config-driven descriptors
+    desc_config = CONFIG.get('descriptors')
+    mordred_features = desc_config.get('mordred', True)
+    fingerprints = desc_config.get('morgan_fp', True)
+    sterimol_electronic = desc_config.get('sterimol_electronic', True)
+    chembert = desc_config.get('chemberta', True)
+
+    circus_config = desc_config.get('circus', {})
+    include_circus = circus_config.get('enabled', False)
+    circus_params = {'lower': circus_config.get('lower_radius', 1),
+                     'upper': circus_config.get('upper_radius', 3)} if include_circus else None
+    
+    chyline_config = desc_config.get('chyline', {})
+    include_chyline = chyline_config.get('enabled', False)
+    chyline_params = {'lower': chyline_config.get('lower_length', 2),
+                      'upper': chyline_config.get('upper_length', 4)} if include_chyline else None
+
+
+    print("\n" + "="*75)
+    print("LOADING AND COMBINING TRAIN + TEST FOR UNIFIED DESCRIPTOR CALCULATION")
+    print("="*75)
+
+    # Load train and test CSVs
+    print(f"\nLoading training data from: {train_csv}")
+    train_df = pd.read_excel(train_csv)
+    print(f"Training data shape: {train_df.shape}")
+
+    print(f"\nLoading test data from: {test_csv}")
+    test_df = pd.read_excel(test_csv)
+    print(f"Test data shape: {test_df.shape}")
+
+    print(" DESCRIPTOR PIPELINE:")
+    print(f" Mordred: {mordred_features}")
+    print(f" Morgan FP: {fingerprints}")
+    print(f" Sterimol + Electronic: {sterimol_electronic}")
+    print(f" ChemBERTa: {chembert}")
+    print(f" CircuS: {include_circus}")
+    print(f" ChyLine: {include_chyline}")
+
+    # Create output directory
+    output_dir = output_dir or CONFIG.get('paths.descriptors')
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Add dataset column and combine
+    train_df['dataset'] = 'train'
+    test_df['dataset'] = 'test'
+    combined_df = pd.concat([train_df, test_df], ignore_index=False)
+
+    print(f"\nCombined dataset shape: {combined_df.shape}")
+
+    # Calculate descriptors
+    print(f"\n" + "-"*75)
+    print("Calculating descriptors for COMBINED train + test dataset")
+    print("-"*75)
+
+    targets = list(combined_df[target_col])
+
+    try:
+        # Try loading pre-computed features first
+        molecular_descriptors_cleaned_path = output_path / 'molecular_descriptors_all_cleaned.parquet'
+        print(f"Attempting to load pre-computed features from: {molecular_descriptors_cleaned_path}")
+
+        molecular_descriptors_cleaned = pd.read_parquet(molecular_descriptors_cleaned_path)
+        if 'Unnamed: 0' in molecular_descriptors_cleaned.columns:
+            molecular_descriptors_cleaned = molecular_descriptors_cleaned.drop(columns=['Unnamed: 0'])
+
+        print("✓ Successfully loaded pre-computed combined features.")
+
+        try:
+            molecular_descriptors_cleaned[target_col] = targets
+            molecular_descriptors_cleaned['dataset'] = combined_df['dataset'].values
+
+            train_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'train']
+            test_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'test']
+
+            train_data_cleaned = train_data_cleaned.drop('dataset', axis=1, errors='ignore')
+            test_data_cleaned = test_data_cleaned.drop('dataset', axis=1, errors='ignore')
+
+            print(f"Training set: {train_data_cleaned.shape[0]} samples × {train_data_cleaned.shape[1]-1} features")
+            print(f"Test set: {test_data_cleaned.shape[0]} samples × {test_data_cleaned.shape[1]-1} features")
+
+        except Exception as e:
+            print(f'Error while assigning train/test cleaned data: {e}')
+            raise
+
+    except FileNotFoundError:
+        # Calculate from scratch
+        print("File not found. Calculating descriptors from scratch...")
+
+        print("\n" + "-"*75)
+        print("Canonicalizing SMILES & Generating 3D Conformers")
+        print("-"*75)
+
+        canonical_smiles_list = []
+        mol_objs = []
+
+        print("Processing molecules (this may take a moment)...")
+        for smi in combined_df['SMILES']:
+            can, mol = get_standardized_mol(smi)
+            canonical_smiles_list.append(can)
+            mol_objs.append(mol)
+
+        # Mordred
+        if mordred_features:
+            print(" • Calculating Mordred descriptors...")
+            calc = Calculator(descriptors, ignore_3D=False)
+            molecular_descriptors = calc.pandas(mol_objs)
+            molecular_descriptors = molecular_descriptors.applymap(
+                lambda x: np.nan if isinstance(x, (mordred.error.Missing, mordred.error.Error)) else x)
+            molecular_descriptors = molecular_descriptors[sorted(molecular_descriptors.columns)]
+            print(f" ✓ Mordred: {molecular_descriptors.shape}")
+        else:
+            molecular_descriptors = pd.DataFrame()
+
+        # Morgan fingerprints
+        if fingerprints:
+            print(" • Calculating Morgan fingerprints...")
+            fingerprints_counts = []
+
+            from rdkit import RDLogger
+            RDLogger.DisableLog('rdApp.*')
+
+            for mol in mol_objs:
+                if mol is not None:
+                    fp = AllChem.GetMorganFingerprint(mol, radius=2, useCounts=True)
+                    count_dict = fp.GetNonzeroElements()
+                    count_array = np.zeros(2048)
+                    for key, val in count_dict.items():
+                        count_array[key % 2048] = val
+                    fingerprints_counts.append(count_array)
+                else:
+                    fingerprints_counts.append(np.nan * np.zeros(2048))
+
+            counts_df = pd.DataFrame(fingerprints_counts,
+                                     columns=[f'C_FP_{i}' for i in range(2048)])
+
+            if molecular_descriptors.empty:
+                molecular_descriptors = counts_df
+            else:
+                molecular_descriptors = pd.concat([molecular_descriptors, counts_df], axis=1)
+
+            print(f" ✓ Morgan FP: {counts_df.shape}")
+
+        # Sterimol + Electronic
+        if sterimol_electronic:
+            print(" • Calculating Enone Sterimol & Electronic descriptors...")
+
+            finder = EnoneCoreFinder()
+            sterimol_calc = SterimolCalculator()
+            electronic_calc = ElectronicCalculator()
+
+            descriptor_data = []
+            for mol in mol_objs:
+                desc = {}
+                if mol:
+                    core_map = finder.get_core_map(mol)
+                    if core_map:
+                        st_res = sterimol_calc.calculate(mol, core_map)
+                        desc.update(st_res)
+                        el_res = electronic_calc.calculate(mol, core_map)
+                        desc.update(el_res)
+
+                descriptor_data.append(desc)
+
+            try:
+                st_df = pd.DataFrame(descriptor_data)
+                st_df.index = molecular_descriptors.index
+                molecular_descriptors = pd.concat([molecular_descriptors, st_df], axis=1)
+                print(f" ✓ Added {st_df.shape[1]} Enone features")
+            except Exception as e:
+                print(f" ✗ Sterimol + Electronic error: {e}")
+
+        # ChemBERTa
+        if chembert:
+            print(" • Calculating ChemBERTa embeddings...")
+            embedder = ChemBERTaEmbedder()
+            if embedder.available:
+                embs = [embedder.get_embedding(smi) for smi in canonical_smiles_list]
+                cb_df = pd.DataFrame(embs, columns=[f'ChemBERTa_{i}' for i in range(384)])
+                molecular_descriptors = pd.concat([molecular_descriptors, cb_df], axis=1)
+                print(f" ✓ ChemBERTa: {cb_df.shape}")
+
+        # CircuS and ChyLine
+        if include_circus or include_chyline:
+            print("Calculating CircuS/ChyLine descriptors...")
+            circus_calc = CircuSDescriptorCalculator(
+                use_circus=include_circus,
+                use_chyline=include_chyline
+            )
+
+            features_df, metadata = circus_calc.calculate_all(
+                canonical_smiles_list,
+                circus_params=circus_params,
+                chyline_params=chyline_params
+            )
+
+            if not features_df.empty:
+                print(f"✓ Generated {metadata['total_features']} fragment features")
+                print(f" - CircuS: {metadata['circus_features']}")
+                print(f" - ChyLine: {metadata['chyline_features']}")
+
+                features_df.index = range(len(combined_df))
+                molecular_descriptors = pd.concat(
+                    [molecular_descriptors, features_df],
+                    axis=1,
+                    sort=False
+                )
+            else:
+                print("✗ No CircuS/ChyLine features generated")
+
+        # Clean and add target
+        print(f"✓ Concatenated. New shape: {molecular_descriptors.shape}")
+
+        molecular_descriptors = molecular_descriptors.reset_index(drop=True)
+
+        # Threshold cleaning
+        nan_threshold = 0.2
+        limit = len(molecular_descriptors) * nan_threshold
+
+        cols_before = molecular_descriptors.shape[1]
+        molecular_descriptors_cleaned = molecular_descriptors.dropna(axis=1, thresh=len(molecular_descriptors) - limit)
+        cols_after = molecular_descriptors_cleaned.shape[1]
+
+        print(f" • Dropped {cols_before - cols_after} columns with >{int(nan_threshold*100)}% missing values")
+
+        # Fill remaining NaNs with median
+        molecular_descriptors_cleaned['dataset'] = combined_df['dataset'].values
+        train_subset = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'train']
+        train_medians = train_subset.select_dtypes(include=['number']).median()
+        molecular_descriptors_cleaned = molecular_descriptors_cleaned.fillna(train_medians)
+
+        print(" • Filled remaining missing values with TRAIN set median")
+
+        # Ensure target and dataset columns exist
+        molecular_descriptors_cleaned[target_col] = targets
+
+        # Final validation
+        if molecular_descriptors_cleaned.isna().sum().sum() > 0:
+            print("WARNING: NaNs still present after cleaning!")
+        else:
+            print("✓ Data is fully clean (no NaNs)")
+
+        # Save files
+        molecular_descriptors.to_parquet(output_path / 'molecular_descriptors_all_raw.parquet', index=True)
+        molecular_descriptors_cleaned.to_parquet(output_path / 'molecular_descriptors_all_cleaned.parquet', index=True)
+
+        train_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'train']
+        test_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'test']
+
+        # Save separate cleaned files
+        train_data_cleaned.to_parquet(output_path / 'molecular_descriptors_train_cleaned.parquet', index=True)
+        test_data_cleaned.to_parquet(output_path / 'molecular_descriptors_test_cleaned.parquet', index=True)
+
+        train_data_cleaned = train_data_cleaned.drop('dataset', axis=1, errors='ignore')
+        test_data_cleaned = test_data_cleaned.drop('dataset', axis=1, errors='ignore')
+
+    # Summary
+    print(f"\n" + "="*75)
+    print("DESCRIPTOR CALCULATION SUMMARY")
+    print("="*75)
+    print(f"Training set: {train_data_cleaned.shape[0]} samples × {train_data_cleaned.shape[1]-1} features")
+    print(f"Test set: {test_data_cleaned.shape[0]} samples × {test_data_cleaned.shape[1]-1} features")
+    print(f"Target column: {target_col}")
+    print(f"Output directory: {output_path}")
+    print("="*75)
+
+    return train_data_cleaned, test_data_cleaned
+
+
+# =============================================================================
+# MACHINE LEARNING
+# =============================================================================
+
+# =============================================================================
+# ADVANCED FEATURE SELECTION
+# =============================================================================
+
+class AdvancedFeatureSelector:
+    """
+    4-method consensus feature selection (TRAINING DATA ONLY).
+    
+    Two modes:
+    - "fast_aggr": Aggressive single-split approach (best empirically for N=56)
+      * StandardScaler
+      * Permutation on single train/test split
+      * Classic RFE (no CV)
+      * Mutual Information
+      * Strict consensus (no backfill)
+    
+    - "cv_safe": Conservative CV-based approach (more robust for generalization)
+      * StandardScaler
+      * Permutation with 5-Fold CV
+      * RFECV (Recursive Feature Elimination with CV)
+      * F-regression (univariate linear)
+      * Consensus with optional backfill
+    
+    Args:
+        X (pd.DataFrame): Training features
+        y (pd.Series): Training target
+        mode (str): "fast_aggr" or "cv_safe" (default: "fast_aggr")
+    """
+    
+    def __init__(self, X, y, mode="fast_aggr"):
+        self.X = X
+        self.y = y
+        self.mode = mode
+        
+        if mode not in ["fast_aggr", "cv_safe"]:
+            raise ValueError(f"Mode must be 'fast_aggr' or 'cv_safe', got '{mode}'")
+        
+        self.scaler = StandardScaler() #StandardScaler() RobustScaler
+        self.X_scaled = pd.DataFrame(
+            self.scaler.fit_transform(X), columns=X.columns)
+        
+        print(f"  AdvancedFeatureSelector initialized in MODE: {mode}")
+    
+    # ========================================================================
+    # MODE 1: FAST_AGGR (Single Split - Aggressive)
+    # ========================================================================
+    
+    def _permutation_importance_fast_aggr(self, n_features=15, model=None):
+        """Method 1 (fast_aggr): Permutation importance - Single Split"""
+        if model is None:
+            model = GradientBoostingRegressor(n_estimators=100, random_state=42)
+        
+        X_train, X_test, y_train, y_test = train_test_split(
+            self.X_scaled, self.y, test_size=0.15, random_state=42)
+        
+        model.fit(X_train, y_train)
+        
+        perm_imp = permutation_importance(
+            model, X_test, y_test, n_repeats=10, random_state=42, n_jobs=-1) #New
+        
+        importances = pd.Series(perm_imp.importances_mean, index=self.X.columns)
+        return importances.nlargest(n_features).index.tolist()
+    
+    def _rfe_selection_fast_aggr(self, n_features=15):
+        """Method 2 (fast_aggr): Standard RFE (no CV)"""
+        os.environ['PYTHONWARNINGS'] = 'ignore'
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+            rfe = RFE(model, n_features_to_select=n_features, step=1)
+            rfe.fit(self.X_scaled, self.y)
+        
+        return list(self.X.columns[rfe.support_])
+    
+    def _mutual_information_fast_aggr(self, n_features=15):
+        """Method 3 (fast_aggr): Mutual Information"""
+        mi_scores = mutual_info_regression(self.X_scaled, self.y, random_state=42) #n_neighbors=5
+        mi_series = pd.Series(mi_scores, index=self.X.columns)
+        return mi_series.nlargest(n_features).index.tolist()
+    
+    # ========================================================================
+    # MODE 2: CV_SAFE (5-Fold CV - Conservative)
+    # ========================================================================
+    
+    def _permutation_importance_cv_safe(self, n_features=15, model=None):
+        """Method 1 (cv_safe): Permutation importance with 5-Fold CV"""
+        if model is None:
+            model = GradientBoostingRegressor(n_estimators=50, max_depth=3, subsample=0.8, 
+                                             min_samples_leaf=5, random_state=42)
+        
+        kf = KFold(n_splits=5, shuffle=True, random_state=42)
+        fold_importances = []
+        
+        for train_idx, val_idx in kf.split(self.X_scaled, self.y):
+            X_train_fold = self.X_scaled.iloc[train_idx]
+            y_train_fold = self.y.iloc[train_idx]
+            X_val_fold = self.X_scaled.iloc[val_idx]
+            y_val_fold = self.y.iloc[val_idx]
+            
+            model_fold = clone(model)
+            model_fold.fit(X_train_fold, y_train_fold)
+            
+            perm_imp = permutation_importance(
+                model_fold, X_val_fold, y_val_fold,
+                n_repeats=5,
+                random_state=42,
+                n_jobs=-1
+            )
+            
+            fold_importances.append(perm_imp.importances_mean)
+        
+        avg_importances = np.mean(fold_importances, axis=0)
+        importances_series = pd.Series(avg_importances, index=self.X.columns)
+        
+        return importances_series.nlargest(n_features).index.tolist()
+    
+    def _rfe_selection_cv_safe(self, n_features=15):
+        """Method 2 (cv_safe): RFECV (Recursive Feature Elimination with CV)"""
+        os.environ['PYTHONWARNINGS'] = 'ignore'
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = RandomForestRegressor(n_estimators=100, max_depth=4, min_samples_leaf=3,
+                                         max_features=1.0, random_state=42, n_jobs=1) #n_jobs=-1
+            cv = KFold(n_splits=5, shuffle=True, random_state=42)
+            rfecv = RFECV(
+                estimator=model,
+                step=1,
+                cv=cv,
+                scoring='neg_root_mean_squared_error',
+                min_features_to_select=1,
+                n_jobs=-1
+            )
+            rfecv.fit(self.X_scaled, self.y)
+        
+        feature_ranks = pd.DataFrame({'feature': self.X.columns, 'rank': rfecv.ranking_})
+        feature_ranks = feature_ranks.sort_values('rank')
+        best_features = feature_ranks.head(n_features)['feature'].tolist()
+        
+        return best_features
+    
+    def _mutual_information_cv_safe(self, n_features=15):
+        """Method 3 (cv_safe): F-regression (Univariate Linear)"""
+        f_scores, _ = f_regression(self.X_scaled, self.y)
+        f_scores = np.nan_to_num(f_scores)
+        scores_series = pd.Series(f_scores, index=self.X.columns)
+        
+        return scores_series.nlargest(n_features).index.tolist()
+    
+    # ========================================================================
+    # UNIFIED PUBLIC INTERFACE (Dispatch to Mode)
+    # ========================================================================
+    
+    def permutation_importance_selection(self, n_features=15, model=None):
+        """Permutation importance (dispatches to mode)"""
+        if self.mode == "fast_aggr":
+            return self._permutation_importance_fast_aggr(n_features, model)
+        else:  # cv_safe
+            return self._permutation_importance_cv_safe(n_features, model)
+    
+    def rfe_selection(self, n_features=15):
+        """RFE / RFECV (dispatches to mode)"""
+        if self.mode == "fast_aggr":
+            return self._rfe_selection_fast_aggr(n_features)
+        else:  # cv_safe
+            return self._rfe_selection_cv_safe(n_features)
+    
+    def mutual_information_selection(self, n_features=15):
+        """Mutual Information / F-regression (dispatches to mode)"""
+        if self.mode == "fast_aggr":
+            return self._mutual_information_fast_aggr(n_features)
+        else:  # cv_safe
+            return self._mutual_information_cv_safe(n_features)
+    
+    def consensus_selection(self, n_features=15, min_methods=2, search_multiplier=1.5,
+                           backfill=None):
+        """
+        Method 4: Consensus voting.
+        
+        Args:
+            n_features (int): Target number of features to return.
+            min_methods (int): Minimum methods that must agree (votes).
+            search_multiplier (float): Pool expansion factor for sub-methods.
+            backfill (bool): Whether to fill missing features (if None, mode decides)
+                - fast_aggr defaults to False (strict consensus)
+                - cv_safe defaults to False (but can override to True)
+        """
+        
+        if backfill is None:
+            backfill = (self.mode == "cv_safe")
+        
+        n_search = int(max(n_features * search_multiplier, n_features + 2))
+        n_search = min(n_search, self.X.shape[1])
+        
+        print(f" Running consensus selection ({self.mode} mode)...")
+        print(f"  Target: {n_features} | Pool: {n_search} | backfill={backfill}")
+        
+        perm_feats = self.permutation_importance_selection(n_features=n_search)
+        rfe_feats = self.rfe_selection(n_features=n_search)
+        mi_feats = self.mutual_information_selection(n_features=n_search)
+        
+        all_feats = perm_feats + rfe_feats + mi_feats
+        feat_counts = Counter(all_feats)
+        
+        candidates = [f for f, count in feat_counts.items() if count >= min_methods]
+        print(f"  Found {len(candidates)} candidates with >= {min_methods} votes.")
+        
+        if backfill and len(candidates) < n_features:
+            missing = n_features - len(candidates)
+            print(f"  Backfilling {missing} features from RFE (Priority).")
+            
+            fillers = [f for f in rfe_feats if f not in candidates]
+            
+            if len(fillers) < missing:
+                remaining = missing - len(fillers)
+                fillers_perm = [f for f in perm_feats if f not in candidates and f not in fillers]
+                fillers.extend(fillers_perm[:remaining])
+            
+            candidates.extend(fillers[:missing])
+        
+        if len(candidates) > n_features:
+            def sort_key(feat):
+                return (feat_counts[feat],
+                        1 if feat in rfe_feats else 0,
+                        1 if feat in perm_feats else 0)
+            
+            candidates.sort(key=sort_key, reverse=True)
+            candidates = candidates[:n_features]
+        
+        print(f"  Final consensus: {len(candidates)} features")
+        
+        return candidates
+    
+
+def select_features_advanced(data, target_col, method='consensus', n_features=20, 
+                            mode='fast_aggr', **kwargs):
+    """
+    Advanced feature selection wrapper.
+    
+    Parameters
+    ----------
+    data : pd.DataFrame
+        Dataset with features and target
+    target_col : str
+        Name of target column
+    method : str
+        Selection method: 'consensus', 'permutation', 'rfe', 'mutual_info'
+    n_features : int
+        Number of features to select
+    mode : str
+        'fast_aggr' (single-split, aggressive) or 'cv_safe' (5-fold CV, conservative)
+    **kwargs
+        Additional parameters (search_multiplier, backfill, etc.)
+    
+    Returns
+    -------
+    pd.DataFrame
+        DataFrame with selected feature names
+    """
+    
+    X = data.drop(target_col, axis=1)
+    y = data[target_col]
+    X = X.fillna(X.median())
+    
+    selector = AdvancedFeatureSelector(X, y, mode=mode)
+    
+    if method == 'consensus':
+        selected = selector.consensus_selection(n_features=n_features, **kwargs)
+    elif method == 'permutation':
+        selected = selector.permutation_importance_selection(n_features=n_features)
+    elif method == 'rfe':
+        selected = selector.rfe_selection(n_features=n_features)
+    elif method == 'mutual_info':
+        selected = selector.mutual_information_selection(n_features=n_features)
+    else:
+        selected = selector.consensus_selection(n_features=n_features, **kwargs)
+    
+    return pd.DataFrame({'feature': selected})
+
+    
+# =============================================================================
+# BASELINE MODELS
 # =============================================================================
 
 class BaselineModels:
@@ -567,78 +1401,9 @@ class BaselineModels:
         
         return np.mean(null_rmse_list), np.std(null_rmse_list), null_rmse_list
 
-# =============================================================================
-# PART 5: ADVANCED FEATURE SELECTION
-# =============================================================================
-
-class AdvancedFeatureSelector:
-    """4-method consensus feature selection (TRAINING DATA ONLY).
-    
-    **Methods**:
-    1. **Permutation Importance**: GB model-aware (10 repeats)
-    2. **RFE**: Recursive elimination (RF wrapper)
-    3. **Mutual Information**: Information-theoretic filter
-    4. **Consensus**: ≥2 methods must agree
-    
-    Args:
-        X (pd.DataFrame): Training features
-        y (pd.Series): Training target
-    """
-    
-    
-    def __init__(self, X, y):
-        self.X = X
-        self.y = y
-        self.scaler = StandardScaler()
-        self.X_scaled = pd.DataFrame(
-            self.scaler.fit_transform(X), columns=X.columns)
-    
-    def permutation_importance_selection(self, model=None, threshold=0.01):
-        """Method 1: Permutation importance (model-aware)"""
-        if model is None:
-            model = GradientBoostingRegressor(n_estimators=100, random_state=42)
-        
-        X_train, X_test, y_train, y_test = train_test_split(
-            self.X_scaled, self.y, test_size=0.15, random_state=42)
-        model.fit(X_train, y_train)
-        
-        perm_imp = permutation_importance(
-            model, X_test, y_test, n_repeats=10, random_state=42, n_jobs=-1)
-        
-        return list(self.X.columns[perm_imp.importances_mean > threshold])
-    
-    def rfe_selection(self, n_features=15):
-        """Method 2: Recursive Feature Elimination"""
-        os.environ['PYTHONWARNINGS'] = 'ignore'
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
-            rfe = RFE(model, n_features_to_select=n_features, step=1)
-            rfe.fit(self.X_scaled, self.y)
-        
-        return list(self.X.columns[rfe.support_])
-    
-    def mutual_information_selection(self, threshold_percentile=75):
-        """Method 3: Information-theoretic selection"""
-        mi_scores = mutual_info_regression(self.X_scaled, self.y, random_state=42)
-        threshold = np.percentile(mi_scores, threshold_percentile)
-        
-        return list(self.X.columns[mi_scores > threshold])
-    
-    def consensus_selection(self, min_methods=2):
-        """Method 4: Consensus voting (≥2 methods required)"""
-        perm_feats = self.permutation_importance_selection()
-        rfe_feats = self.rfe_selection()
-        mi_feats = self.mutual_information_selection()
-        
-        all_feats = perm_feats + rfe_feats + mi_feats
-        from collections import Counter
-        feat_counts = Counter(all_feats)
-        
-        return [f for f, count in feat_counts.items() if count >= min_methods]
 
 # =============================================================================
-# PART 6: HYPERPARAMETER OPTIMIZATION
+# HYPERPARAMETER OPTIMIZATION
 # =============================================================================
 
 class HyperparameterOptimizer:
@@ -657,8 +1422,8 @@ class HyperparameterOptimizer:
         
         # 1. Build Pipeline
         pipeline = Pipeline([
-            ('imputer', SimpleImputer(strategy='mean')),
-            ('scaler', StandardScaler()),
+            ('imputer', SimpleImputer(strategy='median')),
+            ('scaler', StandardScaler()), #StandardScaler RobustScaler
             ('model', estimator)
         ])
         
@@ -695,7 +1460,7 @@ class HyperparameterOptimizer:
         os.environ['PYTHONWARNINGS'] = 'ignore'
         return HyperparameterOptimizer._optimize_pipeline(
             X_train, y_train, 
-            RandomForestRegressor(random_state=42, n_jobs=-1),
+            RandomForestRegressor(random_state=42), #del n_jobs=-1
             HyperparametersConfig.RANDOM_FOREST, cv=cv
         )
         
@@ -705,7 +1470,7 @@ class HyperparameterOptimizer:
 
         return HyperparameterOptimizer._optimize_pipeline(
             X_train, y_train, 
-            xgb.XGBRegressor(random_state=42, n_jobs=-1),
+            xgb.XGBRegressor(random_state=42),
             HyperparametersConfig.XGBOOST, cv=cv
         )
         
@@ -742,7 +1507,7 @@ class HyperparameterOptimizer:
         """GridSearchCV optimization for KNN"""
         return HyperparameterOptimizer._optimize_pipeline(
             X_train, y_train, 
-            KNeighborsRegressor(n_jobs=-1),
+            KNeighborsRegressor(),
             HyperparametersConfig.KNN, cv=cv
         )
 
@@ -754,9 +1519,57 @@ class HyperparameterOptimizer:
             SVR(),
             HyperparametersConfig.SVM, cv=cv
         )
+    
+# =============================================================================
+# PREPARE FINAL MODEL
+# =============================================================================
+
+def prepare_model(X_train, X_test, y_train, y_test,
+                 cv_folds=5, prefit_model=None, method_name='unknown'):
+    """ Train model with hyperparameter optimization
+        Train/Evaluate model. 
+        If prefit_model (Pipeline) is provided, use it directly (skip retraining)."""
+
+    if prefit_model is not None:
+        best_model = prefit_model
+        # It's already fitted on X_train during GridSearchCV(refit=True)
+
+    # Predictions
+    y_pred_train = best_model.predict(X_train)
+    y_pred_test = best_model.predict(X_test)
+
+    # Metrics
+    train_r2 = r2_score(y_train, y_pred_train)
+    test_r2 = r2_score(y_test, y_pred_test)
+    train_rmse = math.sqrt(mean_squared_error(y_train, y_pred_train))
+    test_rmse = math.sqrt(mean_squared_error(y_test, y_pred_test))
+
+    # Rigorous Validation (CV, Bootstrap, AOA)
+    validator = RigorousValidator(X_train, X_test, y_train, y_test, best_model, method_name)
+    cv_results = validator.cross_validation_analysis(n_folds=cv_folds)
+    bootstrap_results = validator.bootstrap_confidence_intervals(n_bootstrap=100)
+    aoa_results = validator.area_of_applicability()
+
+    return {
+        'model': best_model,
+        'train_r2': train_r2,
+        'test_r2': test_r2,
+        'train_rmse': train_rmse,
+        'test_rmse': test_rmse,
+        'cv_r2_mean': cv_results['cv_r2_mean'],
+        'cv_r2_std': cv_results['cv_r2_std'],
+        'cv_rmse_mean': cv_results['cv_rmse_mean'],
+        'cv_rmse_std': cv_results['cv_rmse_std'],
+        'bootstrap': bootstrap_results,
+        'aoa': aoa_results,
+        'X_train': X_train,
+        'X_test': X_test,
+        'y_train': y_train,
+        'y_test': y_test,
+    }
 
 # =============================================================================
-# PART 7: RIGOROUS VALIDATION
+# RIGOROUS VALIDATION
 # =============================================================================
 
 class RigorousValidator:
@@ -772,12 +1585,13 @@ class RigorousValidator:
     """
     
     
-    def __init__(self, X_train, X_test, y_train, y_test, model):
+    def __init__(self, X_train, X_test, y_train, y_test, model, method_name='unknown'):
         self.X_train = X_train
         self.X_test = X_test
         self.y_train = y_train
         self.y_test = y_test
         self.model = model
+        self.method_name = method_name
     
     def cross_validation_analysis(self, n_folds=5):
         """5-fold CV with uncertainty quantification"""
@@ -837,11 +1651,13 @@ class RigorousValidator:
     def area_of_applicability(self):
         """Convex hull analysis for applicability domain"""
         
-        scaler = StandardScaler()
+        scaler = StandardScaler()  #StandardScaler() RobustScaler
         X_train_scaled = scaler.fit_transform(self.X_train)
         X_test_scaled = scaler.transform(self.X_test) 
 
         number_of_features = self.X_train.shape[1]
+
+        method = self.method_name
         
         pca = PCA(n_components=2)
         X_train_pca = pca.fit_transform(X_train_scaled)
@@ -898,10 +1714,9 @@ class RigorousValidator:
         plt.legend()
         plt.grid(True, alpha=0.3)
         plt.tight_layout()
-        #plt.show()
-        plt.savefig('applicability_domain_highres_'+str(number_of_features)+'_.pdf', dpi=300, bbox_inches='tight',
+        plt.savefig('applicability_domain_highres_'+str(method)+'_'+str(number_of_features)+'_.pdf', dpi=300, bbox_inches='tight',
             format='pdf', facecolor='white')
-        print("✓ High-res PDF saved as 'applicability_domain_highres_'"+str(number_of_features)+"'_.pdf'")
+        print("✓ High-res PDF saved as 'applicability_domain_highres_'"+str(method)+'_'+str(number_of_features)+"'_.pdf'")
         
         return {
             'inside_mask': inside_mask,
@@ -946,14 +1761,18 @@ class RigorousValidator:
 
 
 # =============================================================================
-# PART 8: FEATURE CORRELATION ANALYSIS
+# HELPERS
+# =============================================================================
+
+# =============================================================================
+# FEATURE CORRELATION ANALYSIS
 # =============================================================================
 
 def print_feature_correlations(data, selected_features, target_col):
     """
     Print selected features with their correlation to target variable
     USING TRAINING DATASET (same as feature selection)
-    """ #Not whole dataset
+    """
     correlations = []
     
     for feature in selected_features['feature']:
@@ -971,7 +1790,7 @@ def print_feature_correlations(data, selected_features, target_col):
     corr_df = pd.DataFrame(correlations).sort_values('|Correlation|', ascending=False)
     
     print("\n" + "█"*75)
-    print("█" + " FEATURE CORRELATIONS WITH TARGET (ee) ".center(73) + "█")
+    print(f" FEATURE CORRELATIONS WITH TARGET {target_col} ".center(73))
     print("█"*75)
     print(f"\nAnalysis on: TRAINING DATASET ({len(data)} structures)")
     print(f"Method: Pearson correlation coefficient\n")
@@ -1002,345 +1821,188 @@ def print_feature_correlations(data, selected_features, target_col):
 
 
 
+
 # =============================================================================
-# PART 9: DATA PREPARATION WITH CIRCUS DESCRIPTORS
+# FEATURE PRE-FILTERING UTILITIES
 # =============================================================================
 
-def prepare_data_from_csvs(train_csv: str, test_csv: str, target_col: str,
-                        output_dir: Optional[str] = None):
+def drop_high_nan_features(X: pd.DataFrame, target_col: str = 'ee', 
+                          max_nan_ratio: float = 0.2) -> Tuple[pd.DataFrame, List[str]]:
     """
-    Load separate train and test CSV files and calculate comprehensive descriptors.
+    Remove features with excessive missing values (> max_nan_ratio).
 
-    Parameters:
-    -----------
-    train_csv : str, path to training CSV file
-    test_csv : str, path to test CSV file
-    target_col : str, name of target column
-    include_circus : bool, whether to calculate CircuS descriptors
-    include_chyline : bool, whether to calculate ChyLine descriptors
-    output_dir : str, directory to save descriptor files
+    Parameters
+    ----------
+    X : pd.DataFrame
+        Input features + optional target column
+    target_col : str, optional
+        Target column name to preserve (not removed)
+    max_nan_ratio : float
+        Maximum NaN ratio (0.0-1.0) to retain feature
 
-    Returns:
-    --------
-    tuple: (train_data, test_data) both with calculated descriptors and target
+    Returns
+    -------
+    tuple: (filtered_df, kept_columns)
+        Cleaned data + list of retained column names
+
+    Notes
+    -----
+    - Protects target column from removal
+    - Handles edge cases gracefully
+    - Prints summary statistics
     """
-    """Config-driven descriptors."""
-    desc_config = CONFIG.get('descriptors')
-    mordred_features = desc_config.get('mordred', True)
-    fingerprints = desc_config.get('morgan_fp', True)
-    sterimol_electronic = desc_config.get('sterimol_electronic', True)
-    chembert = desc_config.get('chemberta', True)
+    max_nan_ratio = max_nan_ratio or CONFIG.get('filters.nan_threshold', 0.2)
 
-    circus_config = desc_config.get('circus', {})
-    include_circus = circus_config.get('enabled', False)
-    circus_params = {'lower': circus_config.get('lower_radius', 1),
-                     'upper': circus_config.get('upper_radius', 3)} if include_circus else None
-    
-    chyline_config = desc_config.get('chyline', {})
-    include_chyline = chyline_config.get('enabled', False)
-    chyline_params = {'lower': chyline_config.get('lower_length', 2),
-                      'upper': chyline_config.get('upper_length', 4)} if include_chyline else None
-
-
-    print("\n" + "="*75)
-    print("LOADING AND COMBINING TRAIN + TEST FOR UNIFIED DESCRIPTOR CALCULATION")
-    print("="*75)
-
-    # Load train and test CSVs
-    print(f"\nLoading training data from: {train_csv}")
-    train_df = pd.read_excel(train_csv)
-    print(f"Training data shape: {train_df.shape}")
-
-    print(f"\nLoading test data from: {test_csv}")
-    test_df = pd.read_excel(test_csv)
-    print(f"Test data shape: {test_df.shape}")
-
-    print("    DESCRIPTOR PIPELINE:")
-    print(f"   Mordred:     {mordred_features}")
-    print(f"   Morgan FP:   {fingerprints}")
-    print(f"   Sterimol + Electronic: {sterimol_electronic}")
-    print(f"   ChemBERTa:   {chembert}")
-    print(f"   CircuS:      {include_circus}")
-    print(f"   ChyLine:     {include_chyline}")
-
-    # Create output directory
-    output_dir = output_dir or CONFIG.get('paths.descriptors')
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Add dataset column and combine BEFORE descriptor calculation
-    train_df['dataset'] = 'train'
-    test_df['dataset'] = 'test'
-    combined_df = pd.concat([train_df, test_df], ignore_index=False)
-    print(f"\nCombined dataset shape: {combined_df.shape}")
-
-    # Calculate descriptors ONCE for combined dataset
-    print(f"\n" + "-"*75)
-    print("Calculating descriptors for COMBINED train + test dataset")
-    print("-"*75)
-
-    targets = list(combined_df[target_col])
-        
-    try:
-        # Try loading pre-computed combined features first
-        molecular_descriptors_cleaned_path = output_path / 'molecular_descriptors_all_cleaned.csv'
-            
-        print(f"Attempting to load pre-computed features from: {molecular_descriptors_cleaned_path}")
-        molecular_descriptors_cleaned = pd.read_csv(molecular_descriptors_cleaned_path)
-        if 'Unnamed: 0' in molecular_descriptors_cleaned.columns:
-            molecular_descriptors_cleaned = molecular_descriptors_cleaned.drop(columns=['Unnamed: 0'])
-            print("✓ Successfully loaded pre-computed combined features.")
-        try:
-            molecular_descriptors_cleaned[target_col] = targets
-            molecular_descriptors_cleaned['dataset'] = combined_df['dataset'].values
-
-            train_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'train']
-            test_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'test']
-            
-            train_data_cleaned = train_data_cleaned.drop('dataset', axis=1, errors='ignore')
-            test_data_cleaned = test_data_cleaned.drop('dataset', axis=1, errors='ignore')
-
-            print(f"Training set: {train_data_cleaned.shape[0]} samples × {train_data_cleaned.shape[1]-1} features")
-            print(f"Test set: {test_data_cleaned.shape[0]} samples × {test_data_cleaned.shape[1]-1} features")
-        except:
-
-            print('Error while assigning train test cleaned data')
-
-    except FileNotFoundError:
-        # Calculate all descriptors from scratch on combined data
-        print("File not found. Calculating descriptors from scratch...")
-
-        try:
-            mol_objs = [Chem.MolFromSmiles(smi) for smi in combined_df['SMILES']]
-        except:
-            mol_objs = [Chem.MolFromSmiles(smi) for smi in combined_df['AI_generated_SMILES']]
-
-
-        mol_objs = [Chem.AddHs(mol) if mol is not None else None for mol in mol_objs]
-
-        # Mordred
-        
-        if mordred_features:
-            print("  • Calculating Mordred descriptors...")
-            calc = Calculator(descriptors, ignore_3D=False)
-            molecular_descriptors = calc.pandas(mol_objs)
-            molecular_descriptors = molecular_descriptors.applymap(
-                lambda x: np.nan if isinstance(x, (mordred.error.Missing, mordred.error.Error)) else x)
-            molecular_descriptors = molecular_descriptors[sorted(molecular_descriptors.columns)]
-            print(f"    ✓ Mordred: {molecular_descriptors.shape}")
-
-        # Morgan fingerprints
-        
-        if fingerprints:
-            print("  • Calculating Morgan fingerprints...")
-            fingerprints_counts = []
-            from rdkit import RDLogger
-
-            RDLogger.DisableLog('rdApp.*')
-
-            for mol in mol_objs:
-                if mol is not None:
-                    fp = AllChem.GetMorganFingerprint(mol, radius=2, useCounts=True)
-                    count_dict = fp.GetNonzeroElements()
-                    count_array = np.zeros(2048)
-                    for key, val in count_dict.items():
-                        count_array[key % 2048] = val
-                    fingerprints_counts.append(count_array)
-                else:
-                    fingerprints_counts.append(np.nan * np.zeros(2048))
-
-            counts_df = pd.DataFrame(fingerprints_counts,
-                                    columns=[f'C_FP_{i}' for i in range(2048)])
-            molecular_descriptors = pd.concat([molecular_descriptors, counts_df], axis=1)
-            print(f"    ✓ Morgan FP: {counts_df.shape}")
-
-        # Sterimol + Electronic
-        
-        if sterimol_electronic:
-            print("  • Calculating Sterimol and Electronic descriptors...")
-            sterimol_desc = []
-            for mol in mol_objs:
-                desc_dict = {}
-                if mol is not None:
-                    for atom_idx in range(mol.GetNumAtoms()):
-                        L, B1, B5 = SterimolCalculator.calculate_sterimol(mol, atom_idx)
-                        if not np.isnan(L):
-                            desc_dict[f"Sterimol_L_atom{atom_idx}"] = L
-                            desc_dict[f"Sterimol_B1_atom{atom_idx}"] = B1
-                            desc_dict[f"Sterimol_B5_atom{atom_idx}"] = B5
-
-                        en = ElectronicDescriptors.get_electronegativity(mol, atom_idx)
-                        pol = ElectronicDescriptors.get_polarizability(mol, atom_idx)
-                        if not np.isnan(en):
-                            desc_dict[f"Electronegativity_atom{atom_idx}"] = en
-                        if not np.isnan(pol):
-                            desc_dict[f"Polarizability_atom{atom_idx}"] = pol
-
-                sterimol_desc.append(desc_dict)
-
-            try:
-                sterimol_df = pd.DataFrame(sterimol_desc)
-                sterimol_df.index = range(len(mol_objs))
-                molecular_descriptors.index = range(len(mol_objs))
-                molecular_descriptors = pd.concat([molecular_descriptors, sterimol_df], axis=1)
-                print(f"    ✓ Sterimol + Electronic: {sterimol_df.shape}")
-            except:
-                print("✗ Sterimol + Electronic: not calculated...")
-            
-        # ChemBERTa (optional)
-        
-        if chembert:
-            print("  • Calculating ChemBERTa descriptors...")
-            try:
-                embedder = ChemBERTaEmbedder()
-                if embedder.available:
-                    chemberta_embs = []
-                    smiles_list = combined_df['SMILES'].tolist() if 'SMILES' in combined_df.columns else [Chem.MolToSmiles(m) for m in mol_objs if m]
-                    for smiles in smiles_list:
-                        chemberta_embs.append(embedder.get_embedding(smiles))
-                    chemberta_df = pd.DataFrame(chemberta_embs, 
-                                            columns=[f'ChemBERTa_{i}' for i in range(384)])
-                    molecular_descriptors = pd.concat([molecular_descriptors, chemberta_df], axis=1)
-                    print(f"    ✓ ChemBERTa descriptors: {chemberta_df.shape}")
-            except Exception as e:
-                print(f"    ✗ ChemBERTa error: {e}")
-            
-        # CircuS and ChyLine descriptors
-        if include_circus or include_chyline:
-            print("Calculating CircuS/ChyLine descriptors...")
-                
-            circus_calc = CircuSDescriptorCalculator(
-                use_circus=include_circus, 
-                use_chyline=include_chyline
-                )
-                
-            # Pass ALL SMILES at once (most efficient - DOPtools is vectorized)
-            smiles_list = combined_df['SMILES'].fillna('').tolist()  # Handle NaN as empty string
-                
-            # Calculate all descriptors for the entire dataset
-            features_df, metadata = circus_calc.calculate_all(
-                    smiles_list,
-                    circus_params=circus_params if 'circus_params' in locals() else None,
-                    chyline_params=chyline_params if 'chyline_params' in locals() else None
-                )
-                
-            if not features_df.empty:
-                print(f"✓ Generated {metadata['total_features']} fragment features")
-                print(f"  - CircuS: {metadata['circus_features']}")
-                print(f"  - ChyLine: {metadata['chyline_features']}")
-                    
-                # Align indices and concatenate with existing descriptors
-                features_df.index = range(len(combined_df))
-                molecular_descriptors = pd.concat(
-                    [molecular_descriptors, features_df], 
-                    axis=1,
-                    sort=False  # Preserve column order
-                    )
-            else:
-                print("✗ No CircuS/ChyLine features generated")            
-
-       
-        # Clean and add target
-        print(f"✓ Concatenated. New shape: {molecular_descriptors.shape}")
-        molecular_descriptors['dataset'] = combined_df['dataset'].values
-        molecular_descriptors[target_col] = targets
-        molecular_descriptors = molecular_descriptors.reset_index(drop=True)
-        molecular_descriptors_cleaned = molecular_descriptors.dropna(axis=1, how='any')
-        molecular_descriptors_cleaned[target_col] = targets
-
-        molecular_descriptors.to_csv(output_path / 'molecular_descriptors_all_raw.csv', index=True)
-        
-        molecular_descriptors_cleaned.to_csv(output_path / 'molecular_descriptors_all_cleaned.csv', index=True)
-
-        train_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'train']
-        test_data_cleaned = molecular_descriptors_cleaned[molecular_descriptors_cleaned['dataset'] == 'test']
-        # Save separate cleaned files
-        train_data_cleaned.to_csv(output_path / 'molecular_descriptors_train_cleaned.csv', index=True)
-        test_data_cleaned.to_csv(output_path / 'molecular_descriptors_test_cleaned.csv', index=True)
-
-        train_data_cleaned = train_data_cleaned.drop('dataset', axis=1, errors='ignore')
-
-        test_data_cleaned = test_data_cleaned.drop('dataset', axis=1, errors='ignore')
-
-            # Summary
-        print(f"\n" + "="*75)
-        print("DESCRIPTOR CALCULATION SUMMARY")
-        print("="*75)
-        print(f"Training set: {train_data_cleaned.shape[0]} samples × {train_data_cleaned.shape[1]-1} features")
-        print(f"Test set: {test_data_cleaned.shape[0]} samples × {test_data_cleaned.shape[1]-1} features")
-        print(f"Combined cleaned: {molecular_descriptors_cleaned.shape}")
-        print(f"Target column: {target_col}")
-        print(f"Output directory: {output_path}")
-        print("="*75)
-
-    return train_data_cleaned, test_data_cleaned
-
-# =============================================================================
-# PART 10: FEATURE SELECTION & MODEL PREPARATION
-# =============================================================================
-
-def select_features_advanced(data, target_col, method='consensus', n_features=20):
-    """Advanced feature selection (NOT simple correlation)"""
-    
-    X = data.drop(target_col, axis=1)
-    y = data[target_col]
-    X = X.fillna(X.mean())
-    
-    selector = AdvancedFeatureSelector(X, y)
-    
-    if method == 'consensus':
-        selected = selector.consensus_selection(min_methods=2)
-    elif method == 'permutation':
-        selected = selector.permutation_importance_selection()
-    elif method == 'rfe':
-        selected = selector.rfe_selection(n_features=n_features)
-    elif method == 'mutual_info':
-        selected = selector.mutual_information_selection()
+    if target_col is not None and target_col in X.columns:
+        features = X.drop(columns=[target_col])
+        target = X[[target_col]]
     else:
-        selected = selector.consensus_selection()
+        features = X
+        target = None
+
+    nan_ratio = features.isna().mean()
+    kept_cols = nan_ratio[nan_ratio <= max_nan_ratio].index.tolist()
+
+    print(f"\n[NaN Filter]")
+    print(f" Start features: {features.shape[1]}")
+    print(f" Kept features: {len(kept_cols)}")
+    print(f" Removed: {features.shape[1] - len(kept_cols)}")
+
+    X_reduced = features[kept_cols]
+
+    if target is not None:
+        X_reduced = pd.concat([X_reduced, target], axis=1)
+
+    return X_reduced, kept_cols
+
+
+def remove_low_variance_features(X: pd.DataFrame, target_col: str = 'ee',
+                                 threshold: float = 0.01) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    Remove near-constant features using VarianceThreshold.
+
+    Parameters
+    ----------
+    X : pd.DataFrame
+        Input features + optional target column
+    target_col : str, optional
+        Target column name to preserve
+    threshold : float
+        Minimum variance threshold to retain features
+
+    Returns
+    -------
+    tuple: (filtered_df, kept_columns)
+        Variance-filtered data + list of retained column names
+
+    Notes
+    -----
+    - Uses sklearn VarianceThreshold on numeric columns only
+    - Target column is protected from removal
+    - Non-numeric columns are also protected
+    """
+
+    threshold = threshold or CONFIG.get('filters.variance_threshold', 0.01)
+
+    if target_col is not None and target_col in X.columns:
+        features = X.drop(columns=[target_col])
+        target = X[[target_col]]
+    else:
+        features = X
+        target = None
+
+    numeric_cols = features.select_dtypes(include=['number']).columns
+    X_numeric = features[numeric_cols]
+
+    selector = VarianceThreshold(threshold=threshold)
+    selector.fit(X_numeric)
+
+    kept_cols = [col for col, keep in zip(numeric_cols, selector.get_support()) if keep]
+
+    X_filtered = selector.transform(X_numeric)
+
+    print(f"\n[Variance Filter]")
+    print(f" Start features: {len(numeric_cols)}")
+    print(f" Kept features: {len(kept_cols)}")
+    print(f" Removed: {len(numeric_cols) - len(kept_cols)}")
+
+    X_reduced = pd.DataFrame(X_filtered, columns=kept_cols, index=X_numeric.index)
+
+    if target is not None:
+        X_reduced = pd.concat([X_reduced, target], axis=1)
+
+    return X_reduced, kept_cols
+
+
+def drop_highly_correlated_features(train_data: pd.DataFrame, target_col: str = 'ee',
+                                    threshold: float = 0.95) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    Remove highly collinear feature pairs (|correlation| > threshold).
+
+    For each pair of correlated features, removes the one with 
+    LOWER correlation to the target variable.
+
+    Parameters
+    ----------
+    train_data : pd.DataFrame
+        Training data (TRAINING ONLY - prevents data leakage)
+    target_col : str
+        Target column name (used to determine which feature to keep)
+    threshold : float
+        Maximum absolute correlation (0.0-1.0) to retain both features
+
+    Returns
+    -------
+    tuple: (reduced_df, kept_columns)
+        Collinearity-filtered data + list of retained column names
+    """
+
+    threshold = threshold or CONFIG.get('filters.correlation_threshold', 0.95)
     
-    return pd.DataFrame({'feature': selected})
+    # 1. Separate features and target
+    features = train_data.drop(columns=[target_col]).select_dtypes(include=['number'])
+    target = train_data[target_col]
 
-def prepare_model(X_train, X_test, y_train, y_test,
-                 cv_folds=5, prefit_model=None):
-    """ Train model with hyperparameter optimization
-        Train/Evaluate model. 
-        If prefit_model (Pipeline) is provided, use it directly (skip retraining)."""
+    # EDGE CASE #1: Less than 2 features
+    if features.shape[1] < 2:
+        print(f"  Only {features.shape[1]} feature(s), skipping collinearity check")
+        return pd.concat([features, target], axis=1), features.columns.tolist()
 
-    if prefit_model is not None:
-        best_model = prefit_model
-        # It's already fitted on X_train during GridSearchCV(refit=True)
+    # EDGE CASE #2: NaN in features (fill with 0 for calculation)
+    if features.isna().any().any():
+        features = features.fillna(0)
 
-    # Predictions
-    y_pred_train = best_model.predict(X_train)
-    y_pred_test = best_model.predict(X_test)
+    # 2. Calculate Feature-Feature Correlation Matrix
+    corr_matrix = features.corr().abs()
 
-    # Metrics
-    train_r2 = r2_score(y_train, y_pred_train)
-    test_r2 = r2_score(y_test, y_pred_test)
-    train_rmse = math.sqrt(mean_squared_error(y_train, y_pred_train))
-    test_rmse = math.sqrt(mean_squared_error(y_test, y_pred_test))
+    # 3. Calculate Feature-Target Correlation Vector (NEW LOGIC)
+    # Calculates abs correlation of each feature with the target
+    target_corrs = features.corrwith(target).abs().fillna(0)
 
-    # Rigorous Validation (CV, Bootstrap, AOA)
-    validator = RigorousValidator(X_train, X_test, y_train, y_test, best_model)
-    cv_results = validator.cross_validation_analysis(n_folds=cv_folds)
-    bootstrap_results = validator.bootstrap_confidence_intervals(n_bootstrap=100)
-    aoa_results = validator.area_of_applicability()
+    # 4. Upper triangle (avoid double-counting)
+    upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
 
-    return {
-        'model': best_model,
-        'train_r2': train_r2,
-        'test_r2': test_r2,
-        'train_rmse': train_rmse,
-        'test_rmse': test_rmse,
-        'cv_r2_mean': cv_results['cv_r2_mean'],
-        'cv_r2_std': cv_results['cv_r2_std'],
-        'cv_rmse_mean': cv_results['cv_rmse_mean'],
-        'cv_rmse_std': cv_results['cv_rmse_std'],
-        'bootstrap': bootstrap_results,
-        'aoa': aoa_results,
-        'X_train': X_train,
-        'X_test': X_test,
-        'y_train': y_train,
-        'y_test': y_test,
-    }
+    # 5. Select feature with LOWER target correlation for removal
+    to_drop = set()
+
+    for col in upper.columns:
+        for row in upper.index:
+            if upper.loc[row, col] > threshold:
+
+                if target_corrs[row] < target_corrs[col]:
+                    to_drop.add(row)  # Drop row because it predicts target worse
+                else:
+                    to_drop.add(col)  # Drop col because it predicts target worse
+
+    to_drop = list(to_drop)
+    kept = [c for c in features.columns if c not in to_drop]
+
+    print(f"\n[Collinearity Filter]")
+    print(f" Strategy: Keep feature with higher correlation to '{target_col}'")
+    print(f" Start features: {features.shape[1]}")
+    print(f" Kept features: {len(kept)}")
+    print(f" Removed: {len(to_drop)}")
+
+    reduced = pd.concat([features[kept], target], axis=1)
+
+    return reduced, kept

@@ -33,7 +33,7 @@ class QSPRConfig:
     def __init__(self, config_name: str = "config.yaml"):
         self.config_path = self._find_config(config_name)
         self.config = self._load()
-        #print(f"✅ Config loaded: {self.config_path.absolute()}")
+        #print(f" Config loaded: {self.config_path.absolute()}")
     
     def _find_config(self, config_name: str) -> Path:
         here = Path(__file__).parent / config_name
@@ -42,7 +42,7 @@ class QSPRConfig:
         if qspr_dir.exists(): return qspr_dir
         cwd = Path.cwd() / config_name
         if cwd.exists(): return cwd
-        raise FileNotFoundError(f"❌ config.yaml not found near {__file__}")
+        raise FileNotFoundError(f" config.yaml not found near {__file__}")
 
     def _load(self) -> Dict[str, Any]:
         with open(self.config_path, 'r', encoding='utf-8') as f:
@@ -82,22 +82,19 @@ from models_creation import (
     select_features_advanced,
     prepare_model,
     print_feature_correlations,
+    drop_high_nan_features,
+    remove_low_variance_features,
+    drop_highly_correlated_features,
     BaselineModels,
     HyperparameterOptimizer,
     RigorousValidator,
-    AdvancedFeatureSelector,
-    CircuSDescriptorCalculator,
+
 )
 
 from hyperparameters import HyperparametersDisplay
 
 import pandas as pd
 import numpy as np
-
-from sklearn.preprocessing import StandardScaler
-from sklearn.feature_selection import VarianceThreshold
-
-
 # =============================================================================
 # DUAL WRITER: SAVES CONSOLE OUTPUT TO FILE
 # =============================================================================
@@ -129,138 +126,6 @@ class DualWriter:
     def close(self):
         self.log.close()
 
-
-# =============================================================================
-# FEATURE PRE-FILTERING UTILITIES
-# =============================================================================
-
-def drop_high_nan_features(X, target_col='ee', max_nan_ratio=0.2):
-    """Remove features with excessive missing values (> max_nan_ratio).
-    
-    Args:
-        X (pd.DataFrame): Input features + optional target column.
-        targetcol (str, optional): Target column name to preserve.
-        maxnanratio (float): Maximum NaN ratio (0.0-1.0) to retain.
-    
-    Returns:
-        tuple: (filtered_df, kept_columns) - Cleaned data + column names.
-    
-    Notes:
-        Protects target column from removal. Handles edge cases gracefully.
-    """
-    max_nan_ratio = max_nan_ratio or CONFIG.get('filters.nan_threshold', 0.2)
-
-    if target_col is not None and target_col in X.columns:
-        features = X.drop(columns=[target_col])
-        target = X[[target_col]]
-    else:
-        features = X
-        target = None
-    
-    nan_ratio = features.isna().mean()
-    kept_cols = nan_ratio[nan_ratio <= max_nan_ratio].index.tolist()
-    
-    print(f"\n[NaN Filter]")
-    print(f"  Start features: {features.shape[1]}")
-    print(f"  Kept features:  {len(kept_cols)}")
-    print(f"  Removed:        {features.shape[1] - len(kept_cols)}")
-    
-    X_reduced = features[kept_cols]
-    if target is not None:
-        X_reduced = pd.concat([X_reduced, target], axis=1)
-    
-    return X_reduced, kept_cols
-
-
-def remove_low_variance_features(X, target_col='ee', threshold=0.01):
-    """Remove near-constant features using VarianceThreshold.
-    
-    Args:
-        X (pd.DataFrame): Input features + optional target column.
-        targetcol (str, optional): Target column name to preserve.
-        threshold (float): Minimum variance to retain features.
-    
-    Returns:
-        tuple: (filtered_df, kept_columns) - Variance-filtered data.
-    
-    Notes:
-        Uses sklearn VarianceThreshold on numeric columns only.
-        Target column protected from removal.
-    """   
-    threshold = threshold or CONFIG.get('filters.variance_threshold', 0.01)
-
-    if target_col is not None and target_col in X.columns:
-        features = X.drop(columns=[target_col])
-        target = X[[target_col]]
-    else:
-        features = X
-        target = None
-    
-    numeric_cols = features.select_dtypes(include=['number']).columns
-    X_numeric = features[numeric_cols]
-    
-    selector = VarianceThreshold(threshold=threshold)
-    selector.fit(X_numeric)
-    
-    kept_cols = [col for col, keep in zip(numeric_cols, selector.get_support()) if keep]
-    
-    X_filtered = selector.transform(X_numeric)
-    
-    print(f"\n[Variance Filter]")
-    print(f" Start features: {len(numeric_cols)}")
-    print(f" Kept features: {len(kept_cols)}")
-    print(f" Removed: {len(numeric_cols) - len(kept_cols)}")
-    
-    X_reduced = pd.DataFrame(X_filtered, columns=kept_cols, index=X_numeric.index)
-    
-    if target is not None:
-        X_reduced = pd.concat([X_reduced, target], axis=1)
-    
-    return X_reduced, kept_cols
-
-
-def drop_highly_correlated_features(train_data, target_col='ee', threshold=0.95):
-    """Remove highly collinear feature pairs (|corr| > threshold).
-    
-    Args:
-        traindata (pd.DataFrame): Training data (TRAINING ONLY).
-        targetcol (str, optional): Target column to preserve.
-        threshold (float): Maximum absolute correlation (0.0-1.0).
-    
-    Returns:
-        tuple: (reduced_df, kept_columns) - Collinearity-filtered data.
-    
-    Notes:
-        - Upper triangle correlation matrix (avoids double-counting)
-        - Fills NaNs with 0 before correlation
-        - Edge case: <2 features → returns original
-    """    
-    threshold = threshold or CONFIG.get('filters.correlation_threshold', 0.95)
-
-    features = train_data.drop(columns=[target_col]).select_dtypes(include=['number'])
-    target = train_data[[target_col]]
-    
-    # EDGE CASE #1: Less than 2 features
-    if features.shape[1] < 2:
-        print(f"⚠️  Only {features.shape[1]} feature(s), skipping")
-        return pd.concat([features, target], axis=1), features.columns.tolist()
-    
-    # EDGE CASE #2: NaN in features
-    if features.isna().any().any():
-        features = features.fillna(0)
-    
-    corr = features.corr().abs()
-    upper = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))
-    to_drop = [col for col in upper.columns if any(upper[col] > threshold)]
-    kept = [c for c in features.columns if c not in to_drop]
-    
-    print(f"\n[Collinearity Filter]")
-    print(f"  Start features: {features.shape[1]}")
-    print(f"  Kept features:  {len(kept)}")
-    print(f"  Removed:        {len(to_drop)}")
-    
-    reduced = pd.concat([features[kept], target], axis=1)
-    return reduced, kept
 # =============================================================================
 # COMPLETE ANALYSIS WORKFLOW CLASS
 # =============================================================================
@@ -270,7 +135,7 @@ class AdvancedQSPRAnalysis:
     
     **Pipeline Steps**:
     1. Load data + compute descriptors (Mordred/Morgan/Sterimol/CircuS)
-    2. Feature selection (consensus voting: perm/RFE/MI on TRAIN only)  
+    2. Feature selection (consensus voting: Permutation/RFECV/Linear on TRAIN only)  #NEW
     3. Baseline comparisons (dummy + target shuffling)
     4. Hyperparameter optimization (GridSearchCV ×7 models)
     5. Train models + CV/bootstrap/AOA validation
@@ -327,7 +192,7 @@ class AdvancedQSPRAnalysis:
             self: Updated instance with self.traindata, self.testdata
         """
         print("\n" + "█"*75)
-        print("█" + " STEP 1: DATA LOADING & DESCRIPTOR CALCULATION ".center(73) + "█")
+        print(" STEP 1: DATA LOADING & DESCRIPTOR CALCULATION ".center(73))
         print("█"*75)
         
         print(f"\nLoading data from: {self.train_csv}")
@@ -360,7 +225,7 @@ class AdvancedQSPRAnalysis:
         return self
 
     
-    def step2_feature_selection(self, method='consensus', n_features=20):
+    def step2_feature_selection(self, method='consensus', n_features=20, mode='fast_aggr', **kwargs):
         """Step 2: 3-stage feature selection (TRAINING DATA ONLY).
     
         **Stage 1 - Pre-filtering** (Aggressive, unscaled):
@@ -371,10 +236,10 @@ class AdvancedQSPRAnalysis:
         **Stage 2 - Advanced selection** (model-aware):
         | Method | Description |
         |--------|-------------|
-        | consensus | ≥2 methods agree (perm/RFE/MI) |
-        | permutation | GB permutation importance (20 repeats) |
-        | rfe | Recursive Feature Elimination (RF) |
-        | mutualinfo | Information-theoretic ranking |
+        | consensus | ≥2 methods agree |
+        | permutation | GB permutation importance (CV-based) | #NEW UPDATE
+        | rfecv | Recursive Elimination with Cross-Validation |
+        | linear | F-regression (Univariate Linear) | #NEW UPDATE
         
         **Stage 3**: Print feature-target correlations (Pearson)
         
@@ -386,13 +251,24 @@ class AdvancedQSPRAnalysis:
             self: Updated with self.selectedfeatures, self.correlationdf
         """
         print("\n" + "█"*75)
-        print("█" + " STEP 2: ADVANCED FEATURE SELECTION (CONSENSUS VOTING) ".center(73) + "█")
+        print(" STEP 2: ADVANCED FEATURE SELECTION (CONSENSUS VOTING) ".center(73))
         print("█"*75)
+
+        print(f"\nConfiguration:")
+        print(f"├─ Method: {method}")
+        print(f"├─ Target Features: {n_features}")
+        if kwargs:
+            print(f"└─ Tuning Params: {kwargs}")
         
         print("\nSelecting features using multiple methods:")
-        print("├─ Permutation importance (model-aware)")
-        print("├─ Recursive Feature Elimination (RFE)")
-        print("├─ Mutual information (information-theoretic)")
+        if mode == "fast_aggr":
+            print("├─ Permutation importance (Single Split)")
+            print("├─ RFE (Recursive Elimination)")
+            print("├─ Mutual Information")
+        else:  # cv_safe
+            print("├─ Permutation importance (5-Fold CV)")
+            print("├─ RFECV (Recursive Elimination + CV)")
+            print("├─ F-regression (Linear)")
         print("└─ CONSENSUS (≥2 methods must agree)")
         
         X = self.data.drop(self.target_col, axis=1)
@@ -437,9 +313,14 @@ class AdvancedQSPRAnalysis:
 
 
         self.selected_features = select_features_advanced(train_data,             # <- ONLY TRAINING
-                                                          self.target_col, method=method, n_features=n_features)
+                                                          self.target_col, 
+                                                          method=method, 
+                                                          n_features=n_features,
+                                                          mode=mode, 
+                                                          **kwargs)
         
-        
+        self.method_name = method
+        self.current_mode = mode
 
         print(f"\n✓ Selected features: {len(self.selected_features)}")
         print(f"  Removed: {self.data.shape[1] - len(self.selected_features) - 1}")
@@ -464,22 +345,22 @@ class AdvancedQSPRAnalysis:
         1. **Dummy Mean**: Predicts training mean (absolute floor)
         2. **Target Shuffling**: 100x null hypothesis (strongest test)
         
-        Saves selected train/test data to CSV:
-        ../Results/SelectedData/RS{rs}_{method}_{nfeat}_*.csv
+        Saves selected train/test data to parquet:
+        ../Results/SelectedData/RS{rs}_{method}_{nfeat}_*.parquet
         
         Returns:
             dict: Baseline metrics (dummy_rmse, null_mean/std/distribution)
         """
         print("\n" + "█"*75)
-        print("█" + " STEP 3: BASELINE MODEL COMPARISONS ".center(73) + "█")
+        print(" STEP 3: BASELINE MODEL COMPARISONS ".center(73))
         print("█"*75)
         
         # Use SELECTED FEATURES ONLY (chosen from training data)
         selected_feature_list = list(self.selected_features['feature'])
         
         # Extract selected features from train/test sets (from Step 2)
-        self.X_train_selected = self.train_data[selected_feature_list].fillna(self.train_data.mean())
-        self.X_test_selected = self.test_data[selected_feature_list].fillna(self.train_data.mean())
+        self.X_train_selected = self.train_data[selected_feature_list].fillna(self.train_data.median())
+        self.X_test_selected = self.test_data[selected_feature_list].fillna(self.train_data.median()) #mean -> median
 
         self.X_train = self.X_train_selected
         self.X_test = self.X_test_selected
@@ -503,12 +384,12 @@ class AdvancedQSPRAnalysis:
         test_df_to_save['ee'] = self.y_test
 
         # Define file paths
-        train_path = out_dir / f"{tag}_train_data.csv"
-        test_path = out_dir / f"{tag}_test_data.csv"
+        train_path = out_dir / f"{tag}_train_data.parquet"
+        test_path = out_dir / f"{tag}_test_data.parquet"
 
-        # Save to CSV
-        train_df_to_save.to_csv(train_path, index=True)
-        test_df_to_save.to_csv(test_path, index=True)
+        # Save to parquet
+        train_df_to_save.to_parquet(train_path, index=True)
+        test_df_to_save.to_parquet(test_path, index=True)
 
         print(f"\n[Data Saved] Training data -> {train_path}")
         print(f"[Data Saved] Test data     -> {test_path}")
@@ -524,26 +405,32 @@ class AdvancedQSPRAnalysis:
         baselines = {}
         
         # Baseline 1: Dummy Mean
-        print("1. Dummy Mean Predictor")
+        print("1. Dummy Mean Predictor (predicts training mean):")
         dummy_rmse, dummy_r2 = BaselineModels.baseline_dummy_mean(
             self.y_train, self.y_test)
         baselines['dummy'] = {'RMSE': dummy_rmse, 'R2': dummy_r2}
         print(f"   RMSE: {dummy_rmse:.2f}")
         print(f"   R²: {dummy_r2:.4f}")
-        print(f"   (Predicts mean of training target for all samples)")
         
         # Baseline 2: Target Shuffling
-        print("\n2. Target Shuffling Test (100 permutations)")
+        print("\n2. Target Shuffling Validation (100 permutations)")
+        
         null_mean, null_std, null_list = BaselineModels.baseline_target_shuffling(
             self.X_train_selected, self.X_test_selected, self.y_train, self.y_test, n_shuffles=100)
+        
+        threshold_2sigma = null_mean - (2 * null_std)
+        
         baselines['target_shuffling'] = {
             'null_mean': null_mean,
             'null_std': null_std,
-            'null_distribution': null_list
+            'null_distribution': null_list,
+            'threshold_2sigma': threshold_2sigma
         }
-        print(f"   Null RMSE: {null_mean:.2f} ± {null_std:.2f}")
-        print(f"   Interpretation: Randomly shuffled target gives RMSE = {null_mean:.2f}")
-        print(f"   Your models should achieve RMSE << {null_mean:.2f} to be significant")
+        
+        print("   Method: Y-Randomization on fixed feature subset")
+        print(f"   Null RMSE Distribution: {null_mean:.2f} ± {null_std:.2f}")
+        print(f"   True Significance Threshold (Mean - 2σ): < {threshold_2sigma:.2f}")
+        print("   (Models below this threshold capture significant chemical signal)")
         
         # Store results for later steps
         self.baselines = baselines
@@ -575,13 +462,13 @@ class AdvancedQSPRAnalysis:
             dict: {model_name: (best_params, best_score, n_combinations)}
         """ 
         print("\n" + "█"*75)
-        print("█" + " STEP 4: HYPERPARAMETER OPTIMIZATION (GRIDSEARCHCV) ".center(73) + "█")
+        print(" STEP 4: HYPERPARAMETER OPTIMIZATION (GRIDSEARCHCV) ".center(73))
         print("█"*75)
         
         opt_results = {}
         
         if 'RandomForestRegressor' in algorithms:
-            print("\n1️⃣  Optimizing Random Forest hyperparameters...")
+            print("\n1.  Optimizing Random Forest hyperparameters...")
             HyperparametersDisplay.print_hyperparameters('RANDOM_FOREST')
             rf_opt = HyperparameterOptimizer.optimize_random_forest(
                 self.X_train, self.y_train, cv=5)
@@ -597,7 +484,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {rf_opt['n_combinations']}")
 
         if 'XGBoost' in algorithms:
-            print("\n2️⃣  Optimizing XGBoost hyperparameters...")
+            print("\n2.  Optimizing XGBoost hyperparameters...")
             HyperparametersDisplay.print_hyperparameters('XGBOOST')
             xgb_opt = HyperparameterOptimizer.optimize_xgboost(
                 self.X_train, self.y_train, cv=5)
@@ -615,7 +502,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {xgb_opt['n_combinations']}")
 
         if 'GradientBoosting' in algorithms:
-            print("\n3️⃣  Optimizing Gradient Boosting hyperparameters...")
+            print("\n3.  Optimizing Gradient Boosting hyperparameters...")
             HyperparametersDisplay.print_hyperparameters('GRADIENT_BOOSTING')
             gb_opt = HyperparameterOptimizer.optimize_gradient_boosting(
                 self.X_train, self.y_train, cv=5)
@@ -632,7 +519,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {gb_opt['n_combinations']}")
 
         if 'Ridge' in algorithms:
-            print("\n4️⃣  Optimizing Ridge Regression (Multiple Linear Regression)...")
+            print("\n4.  Optimizing Ridge Regression (Multiple Linear Regression)...")
             HyperparametersDisplay.print_hyperparameters('RIDGE_REGRESSION')
             ridge_opt = HyperparameterOptimizer.optimize_ridge_regression(
                 self.X_train, self.y_train, cv=5)
@@ -645,7 +532,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {ridge_opt['n_combinations']}")
 
         if 'DecisionTree' in algorithms:
-            print("\n5️⃣  Optimizing Decision Tree Regressor...")
+            print("\n5.  Optimizing Decision Tree Regressor...")
             HyperparametersDisplay.print_hyperparameters('DECISION_TREE')
             dt_opt = HyperparameterOptimizer.optimize_decision_tree(
                 self.X_train, self.y_train, cv=5)
@@ -660,7 +547,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {dt_opt['n_combinations']}")
 
         if 'KNN' in algorithms:
-            print("\n6️⃣  Optimizing K-Nearest Neighbors Regressor...")
+            print("\n6.  Optimizing K-Nearest Neighbors Regressor...")
             HyperparametersDisplay.print_hyperparameters('KNN')
             knn_opt = HyperparameterOptimizer.optimize_knn(
                 self.X_train, self.y_train, cv=5)
@@ -674,7 +561,7 @@ class AdvancedQSPRAnalysis:
             print(f"   ✓ Combinations tested: {knn_opt['n_combinations']}")
 
         if 'SVR' in algorithms:
-            print("\n7️⃣  Optimizing Support Vector Regressor...")
+            print("\n7.  Optimizing Support Vector Regressor...")
             HyperparametersDisplay.print_hyperparameters('SVM')
             svr_opt = HyperparameterOptimizer.optimize_svr(
                 self.X_train, self.y_train, cv=5)
@@ -706,7 +593,7 @@ class AdvancedQSPRAnalysis:
             list: Model results dictionary
         """ 
         print("\n" + "█"*75)
-        print("█" + " STEP 5: TRAINING ML ALGORITHMS ".center(73) + "█")
+        print(" STEP 5: TRAINING ML ALGORITHMS ".center(73))
         print("█"*75)
         
         model_results = []
@@ -723,7 +610,7 @@ class AdvancedQSPRAnalysis:
             result = prepare_model(
                 self.X_train_selected, self.X_test_selected,
                 self.y_train, self.y_test,
-                cv_folds=5, prefit_model=optimized_pipeline)
+                cv_folds=5, prefit_model=optimized_pipeline, method_name = self.method_name)
             
             # Define output directory for models and create it
             model_out_dir = Path(CONFIG.get('paths.models'))
@@ -752,10 +639,6 @@ class AdvancedQSPRAnalysis:
             result['algorithm'] = algo
             result['p_value'] = stat_test['p_value']
             result['significant'] = stat_test['significant']
-            
-            #print(f"   Train R²: {result['train_r2']:.3f}")
-            #print(f"   Test R²: {result['test_r2']:.3f}")
-            #print(f"   CV R²: {result['cv_r2_mean']:.3f} ± {result['cv_r2_std']:.3f}")
 
             print(f"   Train RMSE: {result['train_rmse']:.2f}")
             print(f"   Test RMSE: {result['test_rmse']:.2f}")
@@ -772,7 +655,7 @@ class AdvancedQSPRAnalysis:
             elif stat_test['significant']:
                 print(f"   p-value: {stat_test['p_value']:.2e} ✓ Significant")
             elif stat_test['better_than_null']:
-                print(f"   p-value: {stat_test['p_value']:.2e} ⚠️ Better but not sig.")
+                print(f"   p-value: {stat_test['p_value']:.2e} Better but not sig.")
             else:
                 print(f"   p-value: {stat_test['p_value']:.2e} ✗ WORSE THAN RANDOM")
         
@@ -795,7 +678,7 @@ class AdvancedQSPRAnalysis:
             pd.DataFrame: Complete results table
         """
         print("\n" + "█"*75)
-        print("█" + " STEP 6: RESULTS COMPILATION & ANALYSIS ".center(73) + "█")
+        print(" STEP 6: RESULTS COMPILATION & ANALYSIS ".center(73))
         print("█"*75)
         
         results_data = []
@@ -842,14 +725,14 @@ class AdvancedQSPRAnalysis:
         Computes:
         - Bootstrap confidence intervals (2.5-97.5%)
         - Area of Applicability (Delaunay triangulation PCA-2D)
-        - Interpolative % (inside training hull ✅)
-        - Extrapolative % (outside hull ⚠️)
+        - Interpolative % (inside training hull)
+        - Extrapolative % (outside hull)
         - Statistical significance (t-test vs null)
         
         Generates high-res PDF: applicability_domain.pdf
         """
         print("\n" + "█"*75)
-        print("█" + " STEP 7: UNCERTAINTY QUANTIFICATION & AOA ANALYSIS ".center(73) + "█")
+        print(" STEP 7: UNCERTAINTY QUANTIFICATION & AOA ANALYSIS ".center(73))
         print("█"*75)
         
         # Use best model
@@ -873,7 +756,7 @@ class AdvancedQSPRAnalysis:
         
         return best_result
     
-    def run_complete_analysis(self, method='consensus', n_features=20):
+    def run_complete_analysis(self, method='consensus', n_features=20, **kwargs):
         """Execute full 7-step QSPR pipeline.
     
         Wrapper for steps 1-7. Handles multi-config runs automatically.
@@ -887,14 +770,14 @@ class AdvancedQSPRAnalysis:
         """
         
         
-        print("\n" + "╔" + "═"*73 + "╗")
-        print("║" + " ADVANCED QSPR ANALYSIS - COMPLETE PIPELINE ".center(73) + "║")
-        print("║" + " With CircuS Descriptors & Comprehensive Validation ".center(73) + "║")
-        print("║" + " Including 7 ML Models with Hyperparameter Optimization ".center(73) + "║")
-        print("╚" + "═"*73 + "╝")
+        print("\n" + "═" + "═"*73 + "═")
+        print(" ADVANCED QSPR ANALYSIS - COMPLETE PIPELINE ".center(73))
+        print(" With CircuS Descriptors & Comprehensive Validation ".center(73))
+        print(" Including 7 ML Models with Hyperparameter Optimization ".center(73))
+        print("═" + "═"*73 + "═")
         
         self.step1_load_and_prepare_data()
-        self.step2_feature_selection(method=method, n_features=n_features)
+        self.step2_feature_selection(method=method, n_features=n_features, **kwargs)
         self.step3_baseline_comparison()
         self.step4_hyperparameter_optimization(['RandomForestRegressor', 'XGBoost', 'GradientBoosting', 'Ridge', 'DecisionTree', 'KNN', 'SVR'])
         self.step5_train_models(['RandomForestRegressor', 'XGBoost', 'GradientBoosting', 'Ridge', 'DecisionTree', 'KNN', 'SVR'])
@@ -965,17 +848,20 @@ if __name__ == "__main__":
     RANDOM_STATES = [42]
     
     FEATURE_SELECTION_CONFIGS = [
-        {'method': 'consensus', 'n_features': 10},
-        {'method': 'rfe', 'n_features': 2},
-        {'method': 'rfe', 'n_features': 3},
-        {'method': 'rfe', 'n_features': 4},
-        {'method': 'rfe', 'n_features': 5},
-        {'method': 'rfe', 'n_features': 6},
-        {'method': 'rfe', 'n_features': 7},
-        {'method': 'rfe', 'n_features': 8},
-        {'method': 'rfe', 'n_features': 9},
-        {'method': 'rfe', 'n_features': 10},
-    ]
+    # Config 1: Baseline (Most Conservative)
+    {'method': 'consensus', 'n_features': 10, 'search_multiplier': 1.5, 'min_methods': 2, 'mode': 'fast_aggr', 'backfill': False},
+        {'method': 'consensus', 'n_features': 10, 'search_multiplier': 1.5, 'min_methods': 2, 'mode': 'fast_aggr', 'backfill': False},
+    #{'method': 'consensus', 'n_features': 5, 'search_multiplier': 2.0, 'min_methods': 2, 'mode': 'cv_safe'},
+    
+    # Config 2: Primary Recommendation
+    #{'method': 'consensus', 'n_features': 7, 'search_multiplier': 1.5, 'min_methods': 2, 'mode': 'cv_safe'},
+    
+    # Config 3: Middle Ground
+    #{'method': 'consensus', 'n_features': 9, 'search_multiplier': 1.3, 'min_methods': 2, 'mode': 'cv_safe'},
+    
+    # Config 4: Exploratory (Use with Caution)
+    #{'method': 'consensus', 'n_features': 10, 'search_multiplier': 1.2, 'min_methods': 2, 'mode': 'cv_safe'},
+] #zrezygnowałem z samego RFE od 2 do 10 #{'method': 'rfe', 'n_features': 9},
     
     # =====================================================================
     # EXECUTION LOOP
@@ -985,12 +871,12 @@ if __name__ == "__main__":
     total_runs = len(RANDOM_STATES) * len(FEATURE_SELECTION_CONFIGS)
     current_run = 0
     
-    print("╔" + "═"*73 + "╗")
-    print("║" + " MULTI-CONFIG QSPR ANALYSIS ".center(73) + "║")
-    print("║" + f" Total runs: {total_runs} ".center(73) + "║")
-    print("║" + f" Random states: {RANDOM_STATES} ".center(73) + "║")
-    print("║" + f" Configs per RS: {len(FEATURE_SELECTION_CONFIGS)} ".center(73) + "║")
-    print("╚" + "═"*73 + "╝\n")
+    print("═" + "═"*73 + "═")
+    print(" MULTI-CONFIG QSPR ANALYSIS ".center(73))
+    print(f" Total runs: {total_runs} ".center(73))
+    print(f" Random states: {RANDOM_STATES} ".center(73))
+    print(f" Configs per RS: {len(FEATURE_SELECTION_CONFIGS)} ".center(73))
+    print("═" + "═"*73 + "═\n")
     
     # Outer loop: Random states
     for random_state in RANDOM_STATES:
@@ -1001,9 +887,14 @@ if __name__ == "__main__":
             
             method = config['method']
             n_features = config['n_features']
+            mode = config['mode']
+            extra_params = {k: v for k, v in config.items()
+                if k not in ['method', 'n_features', 'mode']}
             
             print("\n" + "▓"*75)
             print(f"RUN {current_run}/{total_runs}: RS={random_state} | Method={method} | Features={n_features}")
+            if extra_params:
+                print(f"Params: {extra_params}")
             print("▓"*75)
             
             try:
@@ -1011,12 +902,15 @@ if __name__ == "__main__":
                 analysis = AdvancedQSPRAnalysis()
                 analysis.current_method = method
                 analysis.current_nfeatures = n_features
-                analysis.random_state = 42
+                analysis.random_state = random_state
+                analysis.current_mode = mode
         # ===========================
                 # Run complete analysis with current configuration
                 analysis.run_complete_analysis(
-                    method=method,          # ← VARIES per inner loop
-                    n_features=n_features   # ← VARIES per inner loop
+                    method=method,
+                    n_features=n_features,
+                    mode=mode,
+                    **extra_params
                 )
                 
                 # Generate output filename with all parameters
